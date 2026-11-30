@@ -187,7 +187,10 @@ class Engine:
             self.store.put(r.prompt[:e], r.cache, am)
         if not r.prefilling:
             r.pending_tok = am
-            self.commit(r, emit)
+            self.commit(r, emit)                 # .item() waits for the GPU
+        elif str(self.device).startswith("cuda"):
+            torch.cuda.synchronize()             # non-final chunk: wait too, so the scheduler's clock
+                                                 # and cost estimates see the real GPU time
         self.trace.append((self.clock(), "P", r.rid))
 
     def _decode(self, r: Req, emit: Emit):
