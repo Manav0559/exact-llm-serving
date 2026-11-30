@@ -106,3 +106,87 @@ class RoundPlusPolicy:
             if r.prefilling:
                 eng.prefill_chunk(r, emit)
                 break
+
+
+class SlackMaxPolicy:
+    """Prefill priority bounded by the largest inter-token gap this replay has already produced.
+
+    A stream's worst-gap metric only sees its single largest gap, so any round shorter than the
+    largest gap the engine has already caused costs nothing on that metric. Budget
+        G = max(own_round, margin * max(M, floor_frac * baseline_round, floor_ms))
+    where M is the running maximum of observed decoder gaps in this replay (ratchet, never decreases),
+    own_round = one decode per decoding stream (+ one chunk if any prefill is pending) at calibrated
+    costs, baseline_round the same at the reference path's costs. Then, like DeadlinePolicy: run the
+    oldest request's next prefill chunk whenever every decoding stream can still be served before
+    last_commit + G afterwards (EDF check); G never drops below one round, so prefill always progresses; otherwise decode the stream that waited longest.
+    Uses only observed engine state; total work is unchanged (work-conserving), so makespan is too.
+    """
+
+    name = "slackmax"
+
+    def __init__(self, decode_ms: float = 20.0, chunk_ms: float = 28.0, base_decode_ms: float = 37.0,
+                 base_chunk_ms: float = 40.0, floor_frac: float = 0.0, floor_ms: float = 0.0,
+                 margin: float = 0.95, slice_ms: float = 40.0, ratchet: str = "load"):
+        self.td, self.tc = decode_ms, chunk_ms
+        self.btd, self.btc = base_decode_ms, base_chunk_ms
+        self.floor_frac, self.floor_ms, self.margin, self.slice = floor_frac, floor_ms, margin, slice_ms
+        self.M = 0.0
+        self.ratchet = ratchet        # "load": M = peak predicted round; "gap": M = peak observed gap
+        self.last_chunk_t = float("-inf")
+
+    def pick_admit(self, queue, eng):
+        return min(queue, key=lambda r: r.seq)
+
+    def budget(self, n_dec, prefill_pending):
+        own = n_dec * self.td + (self.tc if prefill_pending else 0.0)
+        base = n_dec * self.btd + (self.btc if prefill_pending else 0.0)
+        return max(own, self.margin * max(self.M, self.floor_frac * base, self.floor_ms))
+
+    def _feasible(self, now, first_cost, decoders, G):
+        t = now + first_cost
+        for r in sorted(decoders, key=lambda r: r.last_commit):
+            t += self.td
+            if t > r.last_commit + G:
+                return False
+        return True
+
+    def next_action(self, eng):
+        now = eng.clock()
+        decoders = [r for r in eng.active if r.decoding and r.out]
+        waiting = [r for r in eng.active if r.prefilling]
+        if not decoders and not waiting:
+            return None
+        if waiting:
+            oldest = min(waiting, key=lambda r: r.seq)
+            if not decoders:
+                return ("P", oldest)
+            if self.ratchet == "load":
+                self.M = max(self.M, len(decoders) * self.td + self.tc)
+            if all(r.last_commit >= self.last_chunk_t for r in decoders):
+                return ("P", oldest)          # every stream served since the last chunk: the reference round
+            G = self.budget(len(decoders), True)
+            if self._feasible(now, self.tc, decoders, G):
+                return ("P", oldest)          # extra chunk inside the slack
+        return ("D", min(decoders, key=lambda r: (r.last_commit, r.seq)))
+
+    def run_step(self, eng, emit):
+        start = eng.clock()
+        while True:
+            act = self.next_action(eng)
+            if act is None:
+                return
+            kind, r = act
+            if kind == "P":
+                eng.prefill_chunk(r, emit)
+                self.last_chunk_t = eng.clock()
+            else:
+                prev = r.last_commit
+                eng.decode(r, emit)
+                if prev is not None and self.ratchet == "gap":
+                    self.M = max(self.M, r.last_commit - prev)
+            if r.finished:
+                eng.active = [x for x in eng.active if not x.finished]
+                if eng.queue:
+                    return
+            if eng.clock() - start >= self.slice or max(eng.step_commits.values(), default=0) >= 8:
+                return

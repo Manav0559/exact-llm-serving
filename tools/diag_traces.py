@@ -1,0 +1,112 @@
+"""Diagnose stress traces in virtual time (no GPU): which request sets the p95, and why.
+
+Regenerates the same traces as tools/stress.py (same seed, same rng consumption; text pools are
+replaced by distinct fake token streams, which keeps every repeat / shared-prefix relation), replays
+baseline and optimized policies with T4-measured costs, and prints per-trace ratios plus, for Burst,
+the anatomy of the p95 request.
+
+  python tools/diag_traces.py --seeds 1 --traces 10 --detail
+  python tools/diag_traces.py --seeds 1 2 3 --traces 10 --policies round slackmax
+"""
+import argparse
+import random
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+from stress import make_trace  # noqa: E402
+from twoclocks import driver  # noqa: E402
+from twoclocks.engine import BaselinePolicy, Engine  # noqa: E402
+from twoclocks.sim import Costs, FakeCache, VirtualClock, FakeTimedModel  # noqa: E402
+
+N_TEXT_POOLS = 8          # records in kit/public-workloads.json
+
+BASE = Costs(decode_ms=37.0, decode_per_ctx_ms=0.0, chunk_ms=40.0, chunk_per_ctx_ms=3.0, step_overhead_ms=1.0)
+FAST = Costs(decode_ms=19.0, decode_per_ctx_ms=4.0, chunk_ms=28.0, chunk_per_ctx_ms=4.0, step_overhead_ms=1.0)
+
+
+def traces(seed, n):
+    rng = random.Random(seed)
+    pools = [[10 ** 6 * (i + 1) + j for j in range(800)] for i in range(N_TEXT_POOLS)]
+    for _ in range(4):
+        pools.append([rng.randrange(150000) for _ in range(800)])
+    return [(t, t % 2 == 1, make_trace(rng, pools, t % 2 == 1)) for t in range(n)]
+
+
+def policy_factory(name):
+    from twoclocks import policies
+    if name == "round":
+        return BaselinePolicy
+    if name.startswith("deadline:"):
+        G = float(name.split(":")[1])
+        return lambda: policies.DeadlinePolicy(gap_ms=G, decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms)
+    if name.startswith("slackmax"):
+        arg = name.partition(":")[2]
+        kw = {}
+        for part in filter(None, arg.split(",")):
+            k, v = part.split("=")
+            kw[k] = v if k == "ratchet" else float(v)
+        return lambda: policies.SlackMaxPolicy(decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms,
+                                               base_decode_ms=BASE.decode_ms, base_chunk_ms=BASE.chunk_ms, **kw)
+    raise ValueError(name)
+
+
+def sim(pf, reqs, pressure, costs, prefix):
+    clock = VirtualClock()
+    model = FakeTimedModel(clock, costs)
+    eng = Engine(model, "cpu", 8, pf(), prefix_cache=prefix, clock=lambda: clock.t * 1e3, cache_factory=FakeCache)
+    rec = driver.run_replay(eng, reqs, pressure=pressure, clock=clock, sleep=clock.sleep,
+                            on_step=lambda *_: clock.sleep(costs.step_overhead_ms / 1000))
+    steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
+    m = driver.trial_metrics(dict(scheduled_arrival_ms=rec["scheduled_arrival_ms"], commit_ms=rec["commit_ms"],
+                                  token_ids=rec["token_ids"]), steady, None)
+    return rec, m, eng
+
+
+def anatomy(reqs, rec, eng):
+    """For the request that sets p95 TTFT: arrival, admission wait, chunks, decodes interleaved."""
+    sched, commits = rec["scheduled_arrival_ms"], rec["commit_ms"]
+    ttft = {k: commits[k][0] - sched[k] for k in commits}
+    k = sorted(ttft, key=ttft.get)[int(-(-0.95 * len(ttft) // 1)) - 1]
+    r = next(x for x in reqs if x["request_id"] == k)
+    t0, t1 = sched[k], commits[k][0]
+    acts = [(t, a, rid) for (t, a, rid) in eng.trace if t0 <= t <= t1]
+    own = sum(1 for _, a, rid in acts if a == "P" and rid == k)
+    other_p = sum(1 for _, a, rid in acts if a == "P" and rid != k)
+    dec = sum(1 for _, a, _ in acts if a == "D")
+    return (f"p95 req {k}: arr {t0:.0f} len {len(r['prompt_ids'])} ttft {t1 - t0:.0f} | in window: own chunks {own}, "
+            f"other chunks {other_p}, decodes {dec}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seeds", type=int, nargs="+", default=[1])
+    ap.add_argument("--traces", type=int, default=10)
+    ap.add_argument("--policies", nargs="+", default=["round"])
+    ap.add_argument("--detail", action="store_true")
+    a = ap.parse_args()
+    tot = {p: {False: [], True: []} for p in a.policies}
+    for seed in a.seeds:
+        for t, pressure, reqs in traces(seed, a.traces):
+            recb, mb, engb = sim(lambda: BaselinePolicy(), reqs, pressure, BASE, False)
+            line = [f"s{seed} t{t} {'P' if pressure else 'B'} n={len(reqs):2d}"]
+            for p in a.policies:
+                rec, mo, eng = sim(policy_factory(p), reqs, pressure, FAST, True)
+                sc = driver.score_family([mb], [mo], pressure)
+                tot[p][pressure].append(sc["score"])
+                g = "" if sc["guard_makespan"] and sc["guard_ttft"] else "G!"
+                line.append(f"{p}: {sc['ratio']:.2f}{g}")
+                if a.detail and not pressure and p == a.policies[0]:
+                    line.append("\n    base " + anatomy(reqs, recb, engb) + "\n    opt  " + anatomy(reqs, rec, eng))
+            print("  ".join(line))
+    for p in a.policies:
+        b, q = tot[p][False], tot[p][True]
+        print(f"SUMMARY {p:28s} burst {sum(b) / len(b):6.2f}  pressure {sum(q) / len(q):6.2f}  "
+              f"avg {(sum(b) / len(b) + sum(q) / len(q)) / 2:6.2f}  (n={len(b)}+{len(q)})")
+
+
+if __name__ == "__main__":
+    main()
