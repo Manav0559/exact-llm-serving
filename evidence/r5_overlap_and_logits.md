@@ -39,5 +39,7 @@ or with `logits_to_keep=1` (last row only, as `generate()` does). 32 random prom
 - Engine with `TC_FINAL_LOGITS=last`: warmup selftest **ok**, **15/15 requests exact** against an
   oracle using the same convention (mixed lengths 1-768, a repeated prompt, arrivals 0-200 ms).
 
-Decision: default stays `all` (the default Transformers call). Switch to `last` with one env var if the
-official canary or the organizers say the oracle uses `logits_to_keep=1`.
+Decision: default stays `all` (the default Transformers call). If the organizers say the oracle uses
+`logits_to_keep=1`, change the default in `twoclocks/model.py: final_logits_mode` (the judge sets no
+env vars), rerun the tests, commit, and regenerate `results/practice.json` from that commit. A 4-token
+canary is unlikely to settle it: the first token differed in 0/32 prompts.

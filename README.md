@@ -61,6 +61,11 @@ python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU:
 
 ## Switches (environment variables)
 
+The judge runs the adapter with defaults and sets none of these, so the defaults are what is judged.
+Changing the judged behaviour means editing the default in code (`twoclocks/model.py:
+final_logits_mode`, `twoclocks/variants.py: make_variant`), running the tests, committing, and
+regenerating `results/practice.json` from that commit.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `TC_FINAL_LOGITS` | `all` | How the oracle computes a prefill forward's logits: `all` = default Transformers call (every row), `last` = `logits_to_keep=1`. They differ in fp16 bits on the T4; both modes are verified exact against a matching oracle. |
