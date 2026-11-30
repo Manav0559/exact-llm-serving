@@ -103,9 +103,13 @@ class FastExecutor:
         self.lean = LeanQwen2(model)
         self.device = device
         self.graph = None
+        self.graph_error = None
         if use_graphs and str(device).startswith("cuda"):
-            from .graphs import get_graph_decoder
-            self.graph = get_graph_decoder(model)
+            try:
+                from .graphs import get_graph_decoder
+                self.graph = get_graph_decoder(model)
+            except Exception as ex:          # fall back to the lean eager decode
+                self.graph_error = repr(ex)
         self.forwards = 0
 
     @torch.inference_mode()
