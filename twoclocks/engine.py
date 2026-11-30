@@ -94,29 +94,37 @@ class SoloExecutor:
 
 
 class FastExecutor:
-    """Same forwards as SoloExecutor, issued through the lean op-for-op mirror (twoclocks/lean.py);
-    on CUDA, decode uses CUDA-graph segments (twoclocks/graphs.py). Bit-identity with the
-    Transformers path is checked by probes/lean_check.py before this executor is trusted."""
+    """Same forwards as SoloExecutor, issued through the lean op-for-op mirror (twoclocks/lean.py).
+    On CUDA, decode steps and full 128-token prefill chunks replay CUDA-graph segments
+    (twoclocks/graphs.py); a partial last chunk runs lean eager. Bit-identity with the
+    Transformers path is checked on the T4 by probes/lean_check.py."""
 
     def __init__(self, model, device, use_graphs: bool = True):
+        from .graphs import _CACHE
         from .lean import LeanQwen2
-        self.lean = LeanQwen2(model)
+        key = (id(model), "lean")
+        self.lean = _CACHE.get(key) or LeanQwen2(model)
+        _CACHE[key] = self.lean
         self.device = device
-        self.graph = None
+        self.g1 = self.g128 = None
         self.graph_error = None
         if use_graphs and str(device).startswith("cuda"):
             try:
-                from .graphs import get_graph_decoder
-                self.graph = get_graph_decoder(model)
-            except Exception as ex:          # fall back to the lean eager decode
+                from .graphs import get_runner
+                self.g1 = get_runner(model, 1)
+                self.g128 = get_runner(model, 128)
+            except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
+                self.g1 = self.g128 = None
         self.forwards = 0
 
     @torch.inference_mode()
     def run(self, req: Req, ids: list[int]) -> torch.Tensor:
         self.forwards += 1
-        if len(ids) == 1 and self.graph is not None:
-            return self.graph.step(ids[0], req.cache).clone()
+        if len(ids) == 1 and self.g1 is not None:
+            return self.g1.run(ids, req.cache).clone()
+        if len(ids) == 128 and self.g128 is not None:
+            return self.g128.run(ids, req.cache).clone()
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
         logits = self.lean.forward(x, req.cache, all_logits=True)
         return torch.argmax(logits[0, -1], dim=-1)

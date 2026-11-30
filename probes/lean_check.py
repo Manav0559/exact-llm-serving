@@ -54,17 +54,18 @@ def main():
     base = reqs[1]["prompt_ids"]
     reqs += [dict(request_id=f"x{L}", prompt_ids=base[:L], output_tokens=40) for L in (1, 3, 37, 129, 700)]
 
-    gd = None
+    gd = g128 = None
     try:
-        from twoclocks.graphs import get_graph_decoder
+        from twoclocks.graphs import get_runner
         t = time.time()
-        gd = get_graph_decoder(model)
+        gd = get_runner(model, 1)
+        g128 = get_runner(model, 128)
         log("graph_capture_s", round(time.time() - t, 2))
     except Exception as ex:
         log("graph_error", repr(ex))
 
     stats = dict(lean_rows=0, lean_diff=0, lean_last_only_diff=0, graph_rows=0, graph_diff=0, kv_diff=0,
-                 token_mismatch_requests=0)
+                 graph_chunk_rows=0, graph_chunk_diff=0, token_mismatch_requests=0)
     for r in reqs:
         p, n_out = r["prompt_ids"], min(r["output_tokens"], 40)
         ch, cl, cg = new_cache(model), new_cache(model), new_cache(model)
@@ -72,10 +73,15 @@ def main():
             x = torch.tensor([p[s:e]], device="cuda")
             a = model(input_ids=x, past_key_values=ch, use_cache=True).logits
             b = lean.forward(x, cl)
-            c = lean.forward(x, cg, all_logits=False)
+            if g128 is not None and e - s == 128:
+                g128.run(p[s:e], cg)
+                stats["graph_chunk_rows"] += 1
+                stats["graph_chunk_diff"] += int(not torch.equal(a, g128.logits))
+            else:
+                c = lean.forward(x, cg, all_logits=False)
+                stats["lean_last_only_diff"] += int(not torch.equal(a[:, -1], c[:, -1]))
             stats["lean_rows"] += 1
             stats["lean_diff"] += int(not torch.equal(a, b))
-            stats["lean_last_only_diff"] += int(not torch.equal(a[:, -1], c[:, -1]))
         t_h = int(torch.argmax(a[0, -1]))
         toks = [t_h]
         for _ in range(n_out - 1):
@@ -85,7 +91,7 @@ def main():
             stats["lean_rows"] += 1
             stats["lean_diff"] += int(not torch.equal(a, b))
             if gd is not None:
-                am = gd.step(toks[-1], cg)
+                am = gd.run([toks[-1]], cg)
                 stats["graph_rows"] += 1
                 stats["graph_diff"] += int(not torch.equal(a[0, -1], gd.logits[0, -1]))
                 stats["token_mismatch_requests"] += 0
@@ -135,9 +141,45 @@ def main():
             else:
                 lean.forward(x, cache, all_logits=False)[0, -1].argmax().item()
         return f
-    for ctx in (0, 512):
-        for kind in ("hf", "lean"):
-            tm[f"chunk128_{kind}_ctx{ctx}_incl_setup"] = ms(chunk(kind, ctx))
+    def chunk_fixed(kind, ctx):
+        cache = new_cache(model)
+        if ctx:
+            lean.forward(torch.tensor([p[:ctx]], device="cuda"), cache, all_logits=False)
+        ids = p[ctx:ctx + 128]
+        x = torch.tensor([ids], device="cuda")
+
+        def f():
+            if kind == "hf":
+                model(input_ids=x, past_key_values=cache, use_cache=True).logits[0, -1].argmax().item()
+            elif kind == "lean":
+                lean.forward(x, cache, all_logits=True)[0, -1].argmax().item()
+            else:
+                g128.run(ids, cache).item()
+            for lay in cache.layers:
+                lay.keys, lay.values = lay.keys[:, :, :ctx], lay.values[:, :, :ctx]
+        return f
+    for ctx in (0, 256, 512):
+        for kind in ("hf", "lean") + (("graph",) if g128 is not None else ()):
+            if ctx == 0 and kind != "hf":
+                continue   # ctx 0 needs an empty cache each time; covered by the hf number + incl_setup runs
+            tm[f"chunk128_{kind}_ctx{ctx}"] = ms(chunk_fixed(kind, ctx))
+    if gd is not None:
+        cache = new_cache(model)
+        lean.forward(torch.tensor([p[:256]], device="cuda"), cache, all_logits=False)
+        host, total = [], []
+        for _ in range(20):
+            torch.cuda.synchronize()
+            t = time.perf_counter()
+            am = gd.run([11], cache)
+            t1 = time.perf_counter()
+            am.item()
+            t2 = time.perf_counter()
+            host.append((t1 - t) * 1e3)
+            total.append((t2 - t) * 1e3)
+            for lay in cache.layers:
+                lay.keys, lay.values = lay.keys[:, :, :256], lay.values[:, :, :256]
+        tm["graph_decode_host_launch_ms"] = round(statistics.median(host[5:]), 3)
+        tm["graph_decode_total_ms"] = round(statistics.median(total[5:]), 3)
     log("timings_ms", tm)
     log("done", True)
 

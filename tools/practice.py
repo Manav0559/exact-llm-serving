@@ -39,7 +39,10 @@ def main():
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--variants", nargs="+", default=["baseline", "optimized", "ablation"])
     ap.add_argument("--workloads", nargs="+", default=["burst", "pressure"])
+    ap.add_argument("--tag", default="", help="write summary/traces under results/<tag>/ (experiments)")
     a = ap.parse_args()
+    if a.tag:
+        a.out = a.out.parent / a.tag / a.out.name
     a.out.parent.mkdir(parents=True, exist_ok=True)
 
     import transformers

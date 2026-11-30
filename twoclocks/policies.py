@@ -21,8 +21,9 @@ class DeadlinePolicy:
     name = "deadline"
 
     def __init__(self, gap_ms: float = 120.0, slice_ms: float = 40.0, decode_ms: float = 12.0,
-                 chunk_ms: float = 25.0):
+                 chunk_ms: float = 25.0, gap_rounds: float | None = None):
         self.G, self.slice = gap_ms, slice_ms
+        self.k = gap_rounds          # if set: G = k x (one decode per stream + one chunk), load-relative
         self.td, self.tc = decode_ms, chunk_ms
 
     def pick_admit(self, queue, eng):
@@ -42,7 +43,9 @@ class DeadlinePolicy:
         waiting_first = [r for r in eng.active if r.prefilling]
         if not decoders and not waiting_first:
             return None
-        G = max(self.G, len(decoders) * self.td + self.tc)
+        round_ms = len(decoders) * self.td + self.tc
+        G = self.k * round_ms if self.k is not None else max(self.G, round_ms)
+        G = max(G, round_ms)
         if waiting_first:
             oldest = min(waiting_first, key=lambda r: r.seq)
             if not decoders or self._feasible(now, self.tc, decoders, G):
@@ -73,3 +76,33 @@ class DeadlinePolicy:
                     return
             if eng.clock() - start >= self.slice or max(eng.step_commits.values(), default=0) >= 8:
                 return
+
+
+class RoundPlusPolicy:
+    """Reference round order (every decoding stream once, in admission order, then one prefill chunk for
+    the oldest request in prefill), plus `extra` additional decodes per round for the stream with the
+    fewest tokens left while requests are queued behind the 8-active cap, so a slot frees sooner."""
+
+    name = "roundplus"
+
+    def __init__(self, extra: int = 1):
+        self.extra = extra
+
+    def pick_admit(self, queue, eng):
+        return min(queue, key=lambda r: r.seq)
+
+    def run_step(self, eng, emit):
+        for r in list(eng.active):
+            if r.decoding and r.out:
+                eng.decode(r, emit)
+        if eng.queue and self.extra:
+            dec = [r for r in eng.active if r.decoding and r.out]
+            if dec:
+                short = min(dec, key=lambda r: (r.n_out - len(r.out), r.seq))
+                for _ in range(self.extra):
+                    if short.decoding and eng.step_commits.get(short.rid, 0) < 8:
+                        eng.decode(short, emit)
+        for r in eng.active:
+            if r.prefilling:
+                eng.prefill_chunk(r, emit)
+                break

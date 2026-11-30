@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from twoclocks.engine import BaselinePolicy, Engine  # noqa: E402
-from twoclocks.policies import DeadlinePolicy  # noqa: E402
+from twoclocks.policies import DeadlinePolicy, RoundPlusPolicy  # noqa: E402
 from twoclocks.sim import Costs, FakeCache, simulate  # noqa: E402
 
 
@@ -30,13 +30,15 @@ def public_traces():
     return [mk(r) for r in w["burst"]], [mk(r) for r in w["pressure"]]
 
 
-def random_trace(rng, pressure):
+def random_trace(rng, pressure, shared=False):
     n = rng.randint(5 if pressure else 1, 24)
     reqs = []
+    base = [rng.randrange(10 ** 6) for _ in range(768)]
     for i in range(n):
         L = rng.choice([1, 17, 64, 128, 200, 256, 384, 512, 640, 768])
+        p = base[:L] if shared and rng.random() < 0.5 else [rng.randrange(10 ** 6) for _ in range(L)]
         reqs.append(dict(request_id=f"q{i}", arrival_ms=rng.choice([0, 0, 30, 80, 150, 400, 1000]),
-                         prompt_ids=[rng.randrange(10 ** 6) for _ in range(L)], output_tokens=rng.randint(1, 64)))
+                         prompt_ids=p, output_tokens=rng.randint(1, 64)))
     if pressure:
         for i in range(4):
             reqs[i].update(steady=True, arrival_ms=0, output_tokens=rng.randint(12, 64))
@@ -59,18 +61,24 @@ def main():
     ap.add_argument("--fast-chunk", type=float, default=25)
     ap.add_argument("--gaps", type=float, nargs="+", default=[0, 80, 120, 160, 240, 400])
     ap.add_argument("--random", type=int, default=20)
+    ap.add_argument("--rounds", type=float, nargs="*", default=[])
     a = ap.parse_args()
-    cb = Costs(decode_ms=a.base_decode, chunk_ms=a.base_chunk)
+    cb = Costs(decode_ms=a.base_decode, chunk_ms=a.base_chunk, chunk_per_ctx_ms=20, step_overhead_ms=3)
     cf = Costs(decode_ms=a.fast_decode, chunk_ms=a.fast_chunk)
     burst, pressure = public_traces()
     rng = random.Random(7)
     traces = [("public-burst", burst, False), ("public-pressure", pressure, True)]
-    traces += [(f"rand-burst-{i}", random_trace(rng, False), False) for i in range(a.random)]
-    traces += [(f"rand-pressure-{i}", random_trace(rng, True), True) for i in range(a.random)]
-    variants = {"same-sched-fast": (BaselinePolicy, False)}
+    traces += [(f"rand-burst-{i}", random_trace(rng, False, shared=i % 2 == 1), False) for i in range(a.random)]
+    traces += [(f"rand-pressure-{i}", random_trace(rng, True, shared=i % 2 == 1), True) for i in range(a.random)]
+    variants = {"refOrder+fast+prefix": (BaselinePolicy, True)}
     for G in a.gaps:
         variants[f"deadline-G{G:g}"] = (lambda G=G: DeadlinePolicy(gap_ms=G, decode_ms=a.fast_decode,
                                                                   chunk_ms=a.fast_chunk), True)
+    for e in (1, 2, 3):
+        variants[f"roundplus-e{e}"] = (lambda e=e: RoundPlusPolicy(extra=e), True)
+    for k in a.rounds:
+        variants[f"deadline-k{k:g}"] = (lambda k=k: DeadlinePolicy(gap_rounds=k, decode_ms=a.fast_decode,
+                                                                 chunk_ms=a.fast_chunk), True)
     print(f"{'variant':22s} {'pubB ratio':>10s} {'pubP ratio':>10s} {'B pts':>6s} {'P pts':>6s} {'guard fails':>11s}")
     for name, (pf, prefix) in variants.items():
         pts = {False: [], True: []}
