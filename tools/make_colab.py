@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--exp", action="append", default=[], help="tag:ENV=V ENV2=V2 (optimized only)")
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--no-probe", action="store_true")
+    ap.add_argument("--no-main", action="store_true", help="skip the main practice run")
+    ap.add_argument("--stress", type=int, default=0, help="run tools/stress.py with this many traces")
     a = ap.parse_args()
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip()
     zip_path = ROOT.parent / "06_colab" / "src.zip"
@@ -56,11 +58,15 @@ def main():
     ]
     if not a.no_probe:
         cells.append(("code", "!mkdir -p /content/out && cd /content/src && TC_OUT=/content/out python -u probes/lean_check.py > /content/out/lean.log 2>&1; grep -E '^\\[|Error|error' /content/out/lean.log | cut -c1-1500"))
-    cells.append(("code", f"!cd /content/src && python -u tools/practice.py --trials {a.trials} --tag main > /content/out_main.log 2>&1; grep -E '^(burst|pressure) ' /content/out_main.log | sed 's/\"counters\".*//' | cut -c1-300; tail -3 /content/out_main.log | cut -c1-300"))
+    if a.stress:
+        cells.append(("code", f"!cd /content/src && python -u tools/stress.py --traces {a.stress} --seed 1 > /content/out_stress.log 2>&1; grep -E 'TCST|Error|error' /content/out_stress.log | cut -c1-600"))
+    if not a.no_main:
+        cells.append(("code", f"!cd /content/src && python -u tools/practice.py --trials {a.trials} --tag main > /content/out_main.log 2>&1; grep -E '^(burst|pressure) ' /content/out_main.log | sed 's/\"counters\".*//' | cut -c1-300; tail -3 /content/out_main.log | cut -c1-300"))
     for e in a.exp:
         tag, env = e.split(":", 1)
         cells.append(("code", f"!cd /content/src && {env} python -u tools/practice.py --trials {a.trials} --tag {tag} --variants optimized > /content/out_{tag}.log 2>&1; tail -2 /content/out_{tag}.log | cut -c1-300"))
-    cells.append(("code", SUMMARY))
+    if not a.no_main:
+        cells.append(("code", SUMMARY))
     nb = {"nbformat": 4, "nbformat_minor": 5,
           "metadata": {"accelerator": "GPU", "colab": {"gpuType": "T4", "provenance": []},
                        "kernelspec": {"name": "python3", "display_name": "Python 3"}}, "cells": []}
