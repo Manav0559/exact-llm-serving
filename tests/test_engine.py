@@ -167,7 +167,8 @@ def test_fast_executor_is_used_and_prefix_hits():
     oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device="cpu") for r in reqs}
     rec = driver.run_replay(eng, reqs)
     assert rec["token_ids"] == oracle, rec["token_ids"]
-    assert eng.counters["full_prompt_hits"] >= 2 and eng.counters["prefix_chunks_reused"] >= 4, eng.counters
+    # b repeats a exactly (full hit); c ends at a's NON-final boundary 256 -> partial hit (128) + recompute
+    assert eng.counters["full_prompt_hits"] >= 1 and eng.counters["prefix_chunks_reused"] >= 4, eng.counters
 
 
 def test_segment_runner_eager_matches_transformers():
@@ -198,6 +199,28 @@ def test_variants_with_eager_runners_exact():
             assert e.counters["fast_selftest"] == "ok", e.counters
     finally:
         os.environ.pop("TC_EXECUTOR", None)
+
+
+def test_nonfinal_boundary_prefix_and_aligned_lengths():
+    """Prompt ending at another prompt's non-final 128-boundary must recompute its final chunk; prompts
+    whose length is a multiple of 128 (final chunk is a full 128) stay exact, in every executor mode."""
+    import os
+    from twoclocks.variants import make_variant
+    model = tiny_model(41)
+    rng = random.Random(42)
+    base = [rng.randrange(512) for _ in range(768)]
+    reqs = [dict(request_id="long", arrival_ms=0, prompt_ids=base[:700], output_tokens=6),
+            dict(request_id="b128", arrival_ms=20, prompt_ids=base[:128], output_tokens=4),
+            dict(request_id="b256", arrival_ms=20, prompt_ids=base[:256], output_tokens=4),
+            dict(request_id="b768", arrival_ms=20, prompt_ids=base[:768], output_tokens=3),
+            dict(request_id="r256", arrival_ms=0, prompt_ids=[rng.randrange(512) for _ in range(256)], output_tokens=3)]
+    for mode in ("fast", "fast-eager"):
+        os.environ["TC_EXECUTOR"] = mode
+        try:
+            for name in ("optimized", "ablation"):
+                check_exact(model, reqs, lambda: make_variant(ctx_for(model), name))
+        finally:
+            os.environ.pop("TC_EXECUTOR", None)
 
 
 if __name__ == "__main__":

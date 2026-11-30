@@ -63,8 +63,10 @@ def calibrate(model, device, executor: str) -> tuple[float, float]:
         for s in (0, 128):
             sync()
             t = time.perf_counter()
-            tok = eng.exec.run(r, r.prompt[s:s + 128])
-            int(tok.item())
+            out = eng.exec.run(r, r.prompt[s:s + 128], final=(s == 128))
+            if out is not None:
+                tok = out
+            sync()
             chunks.append((time.perf_counter() - t) * 1e3)
         for _ in range(6):
             sync()

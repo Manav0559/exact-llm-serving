@@ -112,8 +112,9 @@ class SegmentRunner:
         torch.cuda.synchronize()
 
     @torch.inference_mode()
-    def run(self, ids, cache) -> torch.Tensor:
-        """One forward of exactly L tokens for one request; updates `cache`; returns device argmax."""
+    def run(self, ids, cache, need_logits: bool = True):
+        """One forward of exactly L tokens for one request; updates `cache`; returns device argmax.
+        need_logits=False (non-final prefill chunk): stop after the last layer's KV append, return None."""
         layers = cache.layers
         past = cache.get_seq_length()
         L = self.L
@@ -139,6 +140,8 @@ class SegmentRunner:
                 lay.keys = torch.cat([lay.keys, self.k[i]], dim=-2)
                 lay.values = torch.cat([lay.values, self.v[i]], dim=-2)
                 k, v = lay.keys, lay.values
+            if not need_logits and i == self.n - 1:
+                return None
             if mask is None:
                 o = F.scaled_dot_product_attention(self.q[i], k, v, attn_mask=None, dropout_p=0.0,
                                                    scale=l.scaling, is_causal=is_causal, enable_gqa=True)

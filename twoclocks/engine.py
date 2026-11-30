@@ -74,6 +74,8 @@ class PrefixStore:
         for i in range(len(spans) - 1, -1, -1):
             hit = self.snap.get(tuple(prompt[:spans[i][1]]))
             if hit is not None:
+                if i == len(spans) - 1 and hit[1] is None:
+                    continue          # no first token stored there (non-final chunk): recompute last span
                 return i + 1, hit[0], hit[1]
         return None
 
@@ -86,7 +88,7 @@ class SoloExecutor:
         self.forwards = 0
 
     @torch.inference_mode()
-    def run(self, req: Req, ids: list[int]) -> torch.Tensor:
+    def run(self, req: Req, ids: list[int], final: bool = True) -> torch.Tensor:
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
         out = self.model(input_ids=x, past_key_values=req.cache, use_cache=True)
         self.forwards += 1
@@ -122,8 +124,18 @@ class FastExecutor:
         self.forwards = 0
 
     @torch.inference_mode()
-    def run(self, req: Req, ids: list[int]) -> torch.Tensor:
+    def run(self, req: Req, ids: list[int], final: bool = True):
+        """final=False marks a non-final prefill chunk: its logits are never used, so they are not
+        computed (returns None); the KV cache is identical either way."""
         self.forwards += 1
+        if not final:
+            if len(ids) == 128 and self.g128 is not None:
+                self.g128.run(ids, req.cache, need_logits=False)
+            else:
+                x = torch.tensor([ids], dtype=torch.long, device=self.device)
+                self.lean.forward(x, req.cache, need_logits=False)
+            self.last_logits = None
+            return None
         if len(ids) == 1 and self.g1 is not None:
             am = self.g1.run(ids, req.cache).clone()
             self.last_logits = self.g1.logits
@@ -201,7 +213,8 @@ class Engine:
 
     def _prefill_chunk(self, r: Req, emit: Emit):
         s, e = r.spans[r.next_span]
-        am = self.exec.run(r, r.prompt[s:e])
+        final = r.next_span == len(r.spans) - 1
+        am = self.exec.run(r, r.prompt[s:e], final=final)
         r.next_span += 1
         self.counters["forwards_prefill"] += 1
         if self.store is not None:

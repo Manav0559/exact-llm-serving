@@ -71,8 +71,11 @@ class LeanQwen2:
         return cos.to(dtype=self.dtype), sin.to(dtype=self.dtype)
 
     @torch.inference_mode()
-    def forward(self, ids: torch.Tensor, cache, all_logits: bool = True) -> torch.Tensor:
-        """ids: [1, L] long. Updates `cache` (a DynamicCache). Returns logits [1, L or 1, V]."""
+    def forward(self, ids: torch.Tensor, cache, all_logits: bool = True, need_logits: bool = True):
+        """ids: [1, L] long. Updates `cache` (a DynamicCache). Returns logits [1, L or 1, V].
+        need_logits=False (a non-final prefill chunk): stop right after the last layer's KV append and
+        return None. KV depends only on each layer's input, so the cache is identical; the skipped
+        work (last layer's attention + MLP, final norm, lm_head) only produces discarded logits."""
         L = ids.shape[1]
         past = cache.get_seq_length()
         dev = ids.device
@@ -96,6 +99,8 @@ class LeanQwen2:
             q = (q * cos) + (_rotate_half(q) * sin)
             k = (k * cos) + (_rotate_half(k) * sin)
             k, v = cache.update(k, v, li)
+            if not need_logits and li == len(self.layers) - 1:
+                return None
             if mask is None:
                 o = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, scale=self.scaling,
                                                    is_causal=is_causal, enable_gqa=True)
