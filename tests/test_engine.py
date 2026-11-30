@@ -117,6 +117,59 @@ def test_pressure_trigger_and_queue():
             assert rec["scheduled_arrival_ms"][lr["request_id"]] >= rec["trigger_ms"]
 
 
+def envelope_trace(rng, pressure, vocab=512):
+    """A trace at the official bounds: up to 24 requests, prompts 1-768, outputs 1-64, irregular
+    and simultaneous arrivals, repeated prompts, shared prefixes and near matches."""
+    base = [rng.randrange(vocab) for _ in range(768)]
+    n = rng.randint(5 if pressure else 1, 24)
+    reqs = []
+    for i in range(n):
+        L = rng.choice([1, 2, 3, 37, 127, 128, 129, 255, 256, 257, 500, 767, 768])
+        kind = rng.random()
+        if kind < 0.35:
+            p = base[:L]
+        elif kind < 0.5 and L > 1:
+            p = base[:L - 1] + [rng.randrange(vocab)]
+        elif kind < 0.6 and reqs:
+            p = list(rng.choice(reqs)["prompt_ids"])
+        else:
+            p = [rng.randrange(vocab) for _ in range(L)]
+        reqs.append(dict(request_id=f"e{i}", arrival_ms=rng.choice([0, 0, 0, 3, 7, 15, 31, 60]),
+                         prompt_ids=p, output_tokens=rng.randint(1, 64)))
+    if pressure:
+        for i in range(4):
+            reqs[i].update(steady=True, arrival_ms=0, output_tokens=rng.randint(12, 64))
+        reqs[4]["arrival_ms"] = 0
+    return reqs
+
+
+def test_envelope_stress():
+    from twoclocks.variants import make_variant
+    model = tiny_model(11)
+    rng = random.Random(12)
+    for t in range(4):
+        pressure = t % 2 == 1
+        reqs = envelope_trace(rng, pressure)
+        for name in ("baseline", "optimized", "ablation"):
+            check_exact(model, reqs, lambda: make_variant(ctx_for(model), name), pressure=pressure)
+
+
+def test_fast_executor_is_used_and_prefix_hits():
+    from twoclocks.engine import FastExecutor
+    from twoclocks.variants import make_variant
+    model = tiny_model(4)
+    eng = make_variant(ctx_for(model), "optimized")
+    assert isinstance(eng.exec, FastExecutor)
+    p = [5] * 300
+    reqs = [dict(request_id="a", arrival_ms=0, prompt_ids=p, output_tokens=3),
+            dict(request_id="b", arrival_ms=40, prompt_ids=p, output_tokens=5),
+            dict(request_id="c", arrival_ms=40, prompt_ids=p[:256], output_tokens=2)]
+    oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device="cpu") for r in reqs}
+    rec = driver.run_replay(eng, reqs)
+    assert rec["token_ids"] == oracle, rec["token_ids"]
+    assert eng.counters["full_prompt_hits"] >= 2 and eng.counters["prefix_chunks_reused"] >= 4, eng.counters
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

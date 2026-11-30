@@ -55,7 +55,7 @@ class PrefixStore:
     Tensors are shared by reference: DynamicCache appends with torch.cat, never in place.
     """
 
-    def __init__(self, max_tokens: int = 200_000):
+    def __init__(self, max_tokens: int = 80_000):   # ~28 KB KV per token -> <= ~2.2 GB
         self.snap: dict[tuple, tuple[list, torch.Tensor]] = {}
         self.max_tokens = max_tokens
         self.tokens = 0
@@ -93,14 +93,39 @@ class SoloExecutor:
         return torch.argmax(out.logits[0, -1], dim=-1)   # first max = lowest id
 
 
+class FastExecutor:
+    """Same forwards as SoloExecutor, issued through the lean op-for-op mirror (twoclocks/lean.py);
+    on CUDA, decode uses CUDA-graph segments (twoclocks/graphs.py). Bit-identity with the
+    Transformers path is checked by probes/lean_check.py before this executor is trusted."""
+
+    def __init__(self, model, device, use_graphs: bool = True):
+        from .lean import LeanQwen2
+        self.lean = LeanQwen2(model)
+        self.device = device
+        self.graph = None
+        if use_graphs and str(device).startswith("cuda"):
+            from .graphs import get_graph_decoder
+            self.graph = get_graph_decoder(model)
+        self.forwards = 0
+
+    @torch.inference_mode()
+    def run(self, req: Req, ids: list[int]) -> torch.Tensor:
+        self.forwards += 1
+        if len(ids) == 1 and self.graph is not None:
+            return self.graph.step(ids[0], req.cache).clone()
+        x = torch.tensor([ids], dtype=torch.long, device=self.device)
+        logits = self.lean.forward(x, req.cache, all_logits=True)
+        return torch.argmax(logits[0, -1], dim=-1)
+
+
 class Engine:
     """Holds queue + active set; each step asks the policy for actions and executes them."""
 
     def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None,
-                 cache_factory=None):
+                 cache_factory=None, executor: str = "solo"):
         self.model, self.device, self.max_active = model, device, max_active
         self.cache_factory = cache_factory or (lambda: new_cache(model))
-        self.exec = SoloExecutor(model, device)
+        self.exec = FastExecutor(model, device) if executor == "fast" else SoloExecutor(model, device)
         self.policy = policy
         self.store = PrefixStore() if prefix_cache else None
         self.queue: list[Req] = []
