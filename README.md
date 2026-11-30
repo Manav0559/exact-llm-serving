@@ -37,9 +37,12 @@ python kit/benchmark/setup_t4.py && python tools/practice.py
 Other tools:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2)
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 10 tests
 python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
 python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
+python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
+python probes/final_logits_check.py                       # T4: all-rows vs last-row logits convention
+python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU: virtual-time diagnosis
 ```
 
 ## Variants
@@ -55,6 +58,25 @@ python probes/lean_check.py                               # T4: bit-identity of 
   forward overwrites them before reading, so nothing prompt-derived carries across trials.
 - `ablation`: the same engine with the Transformers forward (`TC_ABLATE=executor`; `prefix` and
   `scheduler` are also available).
+
+## Switches (environment variables)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TC_FINAL_LOGITS` | `all` | How the oracle computes a prefill forward's logits: `all` = default Transformers call (every row), `last` = `logits_to_keep=1`. They differ in fp16 bits on the T4; both modes are verified exact against a matching oracle. |
+| `TC_FOLLOW` | `0` | `1` = follower mode: a request whose prompt equals an earlier one in the same replay re-emits that request's committed tokens (the identical computation), then continues from its KV. Off by default. |
+| `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus`. |
+| `TC_ABLATE` | `executor` | Which mechanism the `ablation` variant replaces: `executor`, `prefix`, `scheduler`. |
+
+## Evaluated and not adopted
+
+Evidence in `evidence/` and `tools/diag_traces.py`:
+- Prefill-priority schedulers (deadline, round-plus, SlackMax, RoundSlack): each trades Pressure
+  gaps for Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every
+  steady stream's round gets longer.
+- Decode and prefill chunk on two CUDA streams: bit-identical, but only 3-5 ms saved per round.
+- Batched decode and speculative verification: a multi-row forward changes fp16 rounding, so it can
+  flip a greedy token relative to the one-row oracle.
 
 ## Key design constraint
 
