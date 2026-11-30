@@ -13,7 +13,7 @@ request and on 10 generated traces spanning the official input bounds.
 |---|---|
 | `submission.py` | Adapter: `make_engine(context, variant)` for `"optimized"` and `"ablation"` |
 | `twoclocks/engine.py` | Request state, admission (max 8 active), exact chunk-aligned prefix reuse, the reference policy |
-| `twoclocks/policies.py` | Deadline-feasible scheduler (the optimized policy) |
+| `twoclocks/policies.py` | Alternative schedulers evaluated (deadline-feasible, round-plus); `optimized` keeps the reference round order, which scored best on stress traces |
 | `twoclocks/lean.py` | Lean forward: same tensor ops as Transformers, bit-identical, less Python overhead |
 | `twoclocks/graphs.py` | Decode with CUDA-graph segments; attention stays eager |
 | `twoclocks/driver.py` | Practice replay driver + metrics |
