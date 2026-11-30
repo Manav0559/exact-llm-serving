@@ -190,3 +190,59 @@ class SlackMaxPolicy:
                     return
             if eng.clock() - start >= self.slice or max(eng.step_commits.values(), default=0) >= 8:
                 return
+
+
+class RoundSlackPolicy:
+    """The reference round (every decoding stream once in admission order, then one prefill chunk for
+    the oldest request in prefill), plus extra chunks inside the slack below the peak round.
+
+    M = the longest round this replay has needed so far, predicted from load (decoders x decode cost +
+    one chunk); it only grows. After the round's chunk, run another chunk for the oldest request still
+    in prefill while every decoding stream's projected next commit (now + chunk + its position in the
+    next round x decode cost) stays within margin x M of its last commit. The worst-gap metric sees only
+    a stream's largest gap, so gaps below the peak round cost nothing there, and finishing prefill
+    sooner lowers time to first token. margin=0 gives exactly the reference round.
+    Decode cost = max(calibrated, the engine's running average), so it tracks context length.
+    """
+
+    name = "roundslack"
+
+    def __init__(self, decode_ms: float = 20.0, chunk_ms: float = 28.0, margin: float = 0.95,
+                 max_extra: int = 6):
+        self.td, self.tc, self.margin, self.max_extra = decode_ms, chunk_ms, margin, max_extra
+        self.M = 0.0
+
+    def pick_admit(self, queue, eng):
+        return queue[0]
+
+    def _costs(self, eng):
+        td = max(self.td, eng.counters.get("ema_decode_ms", 0.0))
+        tc = max(self.tc, eng.counters.get("ema_chunk_ms", 0.0))
+        return td, tc
+
+    def run_step(self, eng, emit):
+        td, tc = self._costs(eng)
+        decoders = [r for r in eng.active if r.decoding and r.out]
+        prefill_pending = any(r.prefilling for r in eng.active)
+        self.M = max(self.M, len(decoders) * td + (tc if prefill_pending else 0.0))
+        for r in list(eng.active):
+            if r.decoding and r.out:
+                eng.decode(r, emit)
+        ran = False
+        for r in eng.active:
+            if r.prefilling:
+                eng.prefill_chunk(r, emit)
+                ran = True
+                break
+        if not ran or self.margin <= 0:
+            return
+        for _ in range(self.max_extra):
+            waiting = [r for r in eng.active if r.prefilling]
+            if not waiting:
+                return
+            td, tc = self._costs(eng)
+            now = eng.clock()
+            decs = [r for r in eng.active if r.decoding and r.out]
+            if any(now + tc + (i + 1) * td - r.last_commit > self.margin * self.M for i, r in enumerate(decs)):
+                return
+            eng.prefill_chunk(waiting[0], emit)

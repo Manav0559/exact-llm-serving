@@ -246,6 +246,39 @@ def test_final_logits_last_convention():
         os.environ.pop("TC_FINAL_LOGITS", None)
 
 
+def test_follower_mode_exact():
+    """TC_FOLLOW=1: repeated prompts re-emit the leader's tokens (<= 8 per step), detach and continue from
+    the leader's KV when they need more tokens; every output matches the oracle, in every executor."""
+    import os
+    from twoclocks.variants import make_variant
+    model = tiny_model(61)
+    rng = random.Random(62)
+    p1 = [rng.randrange(512) for _ in range(300)]
+    p2 = [rng.randrange(512) for _ in range(128)]
+    reqs = [dict(request_id="lead1", arrival_ms=0, prompt_ids=p1, output_tokens=6),
+            dict(request_id="f1-more", arrival_ms=0, prompt_ids=p1, output_tokens=20),
+            dict(request_id="f1-less", arrival_ms=30, prompt_ids=p1, output_tokens=3),
+            dict(request_id="lead2", arrival_ms=0, prompt_ids=p2, output_tokens=12),
+            dict(request_id="f2-late", arrival_ms=400, prompt_ids=p2, output_tokens=12),
+            dict(request_id="f2-one", arrival_ms=5, prompt_ids=p2, output_tokens=1)]
+    reqs += [dict(request_id=f"x{i}", arrival_ms=0, prompt_ids=[rng.randrange(512) for _ in range(40)],
+                  output_tokens=4) for i in range(6)]
+    os.environ["TC_FOLLOW"] = "1"
+    try:
+        for mode in ("fast", "fast-eager"):
+            os.environ["TC_EXECUTOR"] = mode
+            try:
+                for name in ("optimized", "ablation"):
+                    check_exact(model, reqs, lambda: make_variant(ctx_for(model), name))
+                e = make_variant(ctx_for(model), "optimized")
+                rec = driver.run_replay(e, reqs)
+                assert e.counters["follower_tokens"] > 0, e.counters
+            finally:
+                os.environ.pop("TC_EXECUTOR", None)
+    finally:
+        os.environ.pop("TC_FOLLOW", None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

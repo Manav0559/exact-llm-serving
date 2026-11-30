@@ -29,6 +29,7 @@ class Req:
     pending_tok: torch.Tensor | None = None   # device argmax not yet committed
     admitted_at: float = 0.0
     last_commit: float | None = None
+    leader: "Req | None" = None   # follower mode: an earlier request with the identical prompt
 
     @property
     def prefilling(self):
@@ -36,7 +37,7 @@ class Req:
 
     @property
     def decoding(self):
-        return not self.prefilling and len(self.out) < self.n_out
+        return self.leader is None and not self.prefilling and len(self.out) < self.n_out
 
     @property
     def finished(self):
@@ -155,7 +156,7 @@ class Engine:
     """Holds queue + active set; each step asks the policy for actions and executes them."""
 
     def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None,
-                 cache_factory=None, executor: str = "solo"):
+                 cache_factory=None, executor: str = "solo", follow: bool = False):
         self.model, self.device, self.max_active = model, device, max_active
         self.cache_factory = cache_factory or (lambda: new_cache(model))
         if executor == "fast":
@@ -170,7 +171,10 @@ class Engine:
         self.active: list[Req] = []
         self.n_seen = 0
         self.clock = clock or (lambda: 0.0)
-        self.counters = dict(forwards_prefill=0, forwards_decode=0, prefix_chunks_reused=0, full_prompt_hits=0)
+        self.follow = follow
+        self.leaders: dict[tuple, Req] = {}   # prompt -> first request seen with it (this replay only)
+        self.counters = dict(forwards_prefill=0, forwards_decode=0, prefix_chunks_reused=0, full_prompt_hits=0,
+                             follower_tokens=0)
         self.trace: list[tuple] = []          # (t, action, rid) for analysis
         self.step_commits: dict[str, int] = {}
 
@@ -182,6 +186,14 @@ class Engine:
             r.cache = self.cache_factory()
             r.spans = chunk_spans(len(r.prompt), CHUNK)
             r.admitted_at = self.clock()
+            if self.follow:
+                lead = self.leaders.get(tuple(r.prompt))
+                if lead is not None:
+                    r.leader = lead
+                    r.next_span = len(r.spans)          # no prefill of its own
+                    self.active.append(r)
+                    continue
+                self.leaders[tuple(r.prompt)] = r
             if self.store is not None:
                 hit = self.store.longest(r.prompt, r.spans)
                 if hit is not None:
@@ -243,6 +255,28 @@ class Engine:
         self.step_commits[r.rid] = self.step_commits.get(r.rid, 0) + 1
         emit(r.rid, tok)
 
+    # ---------------------------------------------------------------- follower mode
+    def _feed_followers(self, emit: Emit):
+        """A request whose prompt equals an earlier one's gets the leader's committed tokens: the oracle
+        runs the identical computation for it, so they are its exact outputs. At most 8 per step. If it
+        needs more tokens than the leader makes, it continues from the leader's KV once the leader is done
+        (the cache then holds prompt + n_out-1 tokens, exactly what its next decode needs)."""
+        for r in self.active:
+            lead = r.leader
+            if lead is None:
+                continue
+            while len(r.out) < min(r.n_out, len(lead.out)) and self.step_commits.get(r.rid, 0) < 8:
+                r.pending_tok = torch.tensor(lead.out[len(r.out)])
+                self.commit(r, emit)
+                self.counters["follower_tokens"] += 1
+            if (len(r.out) < r.n_out and lead.finished and len(r.out) == len(lead.out)
+                    and self.step_commits.get(r.rid, 0) < 8):          # a later decode this step stays <= 8
+                for li, lay in enumerate(lead.cache.layers):     # detach: continue on its own
+                    r.cache.update(lay.keys, lay.values, li)
+                if hasattr(r.cache, "n"):
+                    r.cache.n = lead.cache.n
+                r.leader = None
+
     # ---------------------------------------------------------------- driver entry point
     def step(self, arrivals: list[dict], emit: Emit) -> None:
         self.step_commits = {}
@@ -254,12 +288,18 @@ class Engine:
         for r in self.active:
             if r.pending_tok is not None and not r.out:
                 self.commit(r, emit)
+        if self.follow:
+            self._feed_followers(emit)
         self.policy.run_step(self, emit)
+        if self.follow:
+            self._feed_followers(emit)
         self.active = [r for r in self.active if not r.finished]
         self._admit()
         for r in self.active:
             if r.pending_tok is not None and not r.out:
                 self.commit(r, emit)
+        if self.follow:
+            self._feed_followers(emit)
 
 
 class BaselinePolicy:

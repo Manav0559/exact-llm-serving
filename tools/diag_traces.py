@@ -51,13 +51,17 @@ def policy_factory(name):
             kw[k] = v if k == "ratchet" else float(v)
         return lambda: policies.SlackMaxPolicy(decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms,
                                                base_decode_ms=BASE.decode_ms, base_chunk_ms=BASE.chunk_ms, **kw)
+    if name.startswith("roundslack"):
+        kw = {k: float(v) for k, v in (part.split("=") for part in filter(None, name.partition(":")[2].split(",")))}
+        return lambda: policies.RoundSlackPolicy(decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms, **kw)
     raise ValueError(name)
 
 
-def sim(pf, reqs, pressure, costs, prefix):
+def sim(pf, reqs, pressure, costs, prefix, follow=False):
     clock = VirtualClock()
     model = FakeTimedModel(clock, costs)
-    eng = Engine(model, "cpu", 8, pf(), prefix_cache=prefix, clock=lambda: clock.t * 1e3, cache_factory=FakeCache)
+    eng = Engine(model, "cpu", 8, pf(), prefix_cache=prefix, clock=lambda: clock.t * 1e3, cache_factory=FakeCache,
+                 follow=follow)
     rec = driver.run_replay(eng, reqs, pressure=pressure, clock=clock, sleep=clock.sleep,
                             on_step=lambda *_: clock.sleep(costs.step_overhead_ms / 1000))
     steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
@@ -94,7 +98,8 @@ def main():
             recb, mb, engb = sim(lambda: BaselinePolicy(), reqs, pressure, BASE, False)
             line = [f"s{seed} t{t} {'P' if pressure else 'B'} n={len(reqs):2d}"]
             for p in a.policies:
-                rec, mo, eng = sim(policy_factory(p), reqs, pressure, FAST, True)
+                rec, mo, eng = sim(policy_factory(p.replace("+follow", "")), reqs, pressure, FAST, True,
+                                   follow=p.endswith("+follow"))
                 sc = driver.score_family([mb], [mo], pressure)
                 tot[p][pressure].append(sc["score"])
                 g = "" if sc["guard_makespan"] and sc["guard_ttft"] else "G!"

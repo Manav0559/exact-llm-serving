@@ -1,0 +1,8 @@
+OVL {"tag": "identity", "decode_rows": 192, "decode_diff": 0, "chunk_runs": 12, "kv_diff": 0, "logits_diff": 0, "priority_range": [0, -3]}
+OVL {"tag": "round_ms", "k": 1, "seq": 46.2, "ovl": 42.2, "ovl_hp": 42.2, "ovl_decfirst_hp": 45.0}
+OVL {"tag": "round_ms", "k": 2, "seq": 66.9, "ovl": 62.1, "ovl_hp": 62.6, "ovl_decfirst_hp": 64.1}
+OVL {"tag": "round_ms", "k": 3, "seq": 85.6, "ovl": 82.1, "ovl_hp": 81.5, "ovl_decfirst_hp": 80.6}
+OVL {"tag": "round_ms", "k": 4, "seq": 107.5, "ovl": 104.5, "ovl_hp": 104.1, "ovl_decfirst_hp": 103.3}
+OVL {"tag": "solo_ms", "chunk": 27.6, "decode": 20.5}
+FL {"tag": "convention_diff", "prompts": 32, "last_row_bits_differ": 30, "first_token_differs": 0, "seq16_differs": 0}
+FL {"tag": "engine_last_mode", "selftest": "ok", "final_logits": "last", "requests": 15, "inexact": []}

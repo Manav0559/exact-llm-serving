@@ -83,8 +83,11 @@ def make_trace(rng, pools, pressure):
 
 
 def set_policy(spec):
-    """'round' | 'deadline:<G ms>' | 'roundplus:<extra>' -> the env knobs make_variant reads."""
+    """'round' | 'deadline:<G ms>' | 'roundplus:<extra>', optional '+follow' suffix -> the env knobs
+    make_variant reads."""
     import os
+    os.environ["TC_FOLLOW"] = "1" if spec.endswith("+follow") else "0"
+    spec = spec.replace("+follow", "")
     kind, _, arg = spec.partition(":")
     os.environ["TC_POLICY"] = kind
     if kind == "deadline" and arg:
@@ -171,7 +174,7 @@ def main():
                 ratio=round(sc["ratio"], 3), score=round(sc["score"], 2), guard_makespan=sc["guard_makespan"],
                 guard_ttft=sc["guard_ttft"], wall_s=[round(wb, 1), round(wo, 1)], peak_mib=mo_tr["peak_allocated_mib"],
                 selftest=co.get("fast_selftest"), built=co.get("built_policy"),
-                prefix_reused=co.get("prefix_chunks_reused"),
+                prefix_reused=co.get("prefix_chunks_reused"), follower_tokens=co.get("follower_tokens"),
                 full_hits=co.get("full_prompt_hits"))), flush=True)
     for pol in pols:
         for fam, xs in (("burst", totals[pol][False]), ("pressure", totals[pol][True])):

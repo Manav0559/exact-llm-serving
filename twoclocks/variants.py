@@ -6,6 +6,8 @@ ablation  : optimized with ONE mechanism replaced. Default (TC_ABLATE=executor):
             TC_ABLATE=prefix | executor | scheduler selects which (for extra analysis runs).
 Experiment knobs (env): TC_POLICY = round (reference round order, default) | deadline | roundplus;
 TC_GAP_MS / TC_GAP_ROUNDS (deadline), TC_EXTRA (roundplus), TC_SLICE_MS.
+TC_FOLLOW=1: follower mode (a repeated prompt re-emits the earlier request's tokens); off by default.
+TC_FINAL_LOGITS=all|last: the oracle's prefill-logits convention (default all = default Transformers call).
 """
 from __future__ import annotations
 
@@ -103,8 +105,9 @@ def make_variant(context, variant: str):
         policy = BaselinePolicy()
     if ablate == "scheduler":
         policy = BaselinePolicy() if kind != "round" else DeadlinePolicy(decode_ms=td, chunk_ms=tc)
+    follow = os.environ.get("TC_FOLLOW", "0") == "1"      # off until the organizers confirm it is allowed
     eng = Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
-                 executor=executor)
+                 executor=executor, follow=follow)
     from .model import final_logits_mode
     eng.counters["fast_selftest"] = selftest
     eng.counters["final_logits"] = final_logits_mode()
