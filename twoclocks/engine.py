@@ -96,8 +96,10 @@ class SoloExecutor:
 class Engine:
     """Holds queue + active set; each step asks the policy for actions and executes them."""
 
-    def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None):
+    def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None,
+                 cache_factory=None):
         self.model, self.device, self.max_active = model, device, max_active
+        self.cache_factory = cache_factory or (lambda: new_cache(model))
         self.exec = SoloExecutor(model, device)
         self.policy = policy
         self.store = PrefixStore() if prefix_cache else None
@@ -107,13 +109,14 @@ class Engine:
         self.clock = clock or (lambda: 0.0)
         self.counters = dict(forwards_prefill=0, forwards_decode=0, prefix_chunks_reused=0, full_prompt_hits=0)
         self.trace: list[tuple] = []          # (t, action, rid) for analysis
+        self.step_commits: dict[str, int] = {}
 
     # ---------------------------------------------------------------- admission
     def _admit(self):
         while len(self.active) < self.max_active and self.queue:
             r = self.policy.pick_admit(self.queue, self)
             self.queue.remove(r)
-            r.cache = new_cache(self.model)
+            r.cache = self.cache_factory()
             r.spans = chunk_spans(len(r.prompt), CHUNK)
             r.admitted_at = self.clock()
             if self.store is not None:
@@ -122,6 +125,8 @@ class Engine:
                     n, kv, am = hit
                     for li, (k, v) in enumerate(kv):
                         r.cache.update(k, v, li)
+                    if hasattr(r.cache, "n"):          # simulator cache: track length only
+                        r.cache.n = r.spans[n - 1][1]
                     r.next_span = n
                     self.counters["prefix_chunks_reused"] += n
                     if n == len(r.spans):
@@ -130,7 +135,21 @@ class Engine:
             self.active.append(r)
 
     # ---------------------------------------------------------------- actions
+    def _ema(self, kind, dt):
+        key = "ema_" + kind
+        self.counters[key] = dt if key not in self.counters else 0.8 * self.counters[key] + 0.2 * dt
+
     def prefill_chunk(self, r: Req, emit: Emit):
+        t = self.clock()
+        self._prefill_chunk(r, emit)
+        self._ema("chunk_ms", self.clock() - t)
+
+    def decode(self, r: Req, emit: Emit):
+        t = self.clock()
+        self._decode(r, emit)
+        self._ema("decode_ms", self.clock() - t)
+
+    def _prefill_chunk(self, r: Req, emit: Emit):
         s, e = r.spans[r.next_span]
         am = self.exec.run(r, r.prompt[s:e])
         r.next_span += 1
@@ -142,7 +161,7 @@ class Engine:
             self.commit(r, emit)
         self.trace.append((self.clock(), "P", r.rid))
 
-    def decode(self, r: Req, emit: Emit):
+    def _decode(self, r: Req, emit: Emit):
         am = self.exec.run(r, [r.out[-1]])
         self.counters["forwards_decode"] += 1
         r.pending_tok = am
@@ -154,10 +173,12 @@ class Engine:
         r.pending_tok = None
         r.out.append(tok)
         r.last_commit = self.clock()
+        self.step_commits[r.rid] = self.step_commits.get(r.rid, 0) + 1
         emit(r.rid, tok)
 
     # ---------------------------------------------------------------- driver entry point
     def step(self, arrivals: list[dict], emit: Emit) -> None:
+        self.step_commits = {}
         for a in arrivals:
             self.queue.append(Req(a["request_id"], list(a["prompt_ids"]), int(a["output_tokens"]), self.n_seen))
             self.n_seen += 1
