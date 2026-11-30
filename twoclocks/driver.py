@@ -28,7 +28,8 @@ def _strip(r):
 
 
 def run_replay(engine, requests: list[dict], pressure: bool = False, on_step: Callable | None = None,
-               time_limit_s: float = REPLAY_LIMIT_S) -> dict:
+               time_limit_s: float = REPLAY_LIMIT_S, clock: Callable[[], float] | None = None,
+               sleep: Callable[[float], None] | None = None) -> dict:
     """Replay `requests` (fixture order) through `engine`. Returns raw per-request records."""
     order = {r["request_id"]: i for i, r in enumerate(requests)}
     budget = {r["request_id"]: r["output_tokens"] for r in requests}
@@ -40,10 +41,12 @@ def run_replay(engine, requests: list[dict], pressure: bool = False, on_step: Ca
     sched = {r["request_id"]: float(r["arrival_ms"]) for r in pending}
     delivered: set[str] = set()
     state = dict(trigger=None, step_counts={})
-    t0 = time.perf_counter()
+    clock = clock or time.perf_counter      # seconds; a simulator can pass a virtual clock
+    sleep = sleep or time.sleep
+    t0 = clock()
 
     def now_ms():
-        return (time.perf_counter() - t0) * 1e3
+        return (clock() - t0) * 1e3
 
     def emit(rid, tok):
         t = now_ms()
@@ -84,7 +87,7 @@ def run_replay(engine, requests: list[dict], pressure: bool = False, on_step: Ca
                 raise ContractError("no delivered work and nothing pending, but budgets unmet")
             wait = min(p["_sched"] for p in pending) - now_ms()
             if wait > 0:
-                time.sleep(wait / 1e3)
+                sleep(wait / 1e3)
             continue
         state["step_counts"] = {}
         engine.step([_strip(p) for p in due], emit)
