@@ -24,12 +24,14 @@ request and on 10 generated traces spanning the official input bounds.
 
 ## Run
 
-On a Colab T4, from the repository root:
+On a Colab T4, from the repository root, one command reproduces `results/practice.json`:
 
 ```bash
-python kit/benchmark/setup_t4.py      # pinned torch 2.12.0+cu126 / transformers 5.15.1, verifies the T4
-python tools/practice.py              # reproduces results/practice.json (+ summary.json, traces.json)
+python kit/benchmark/setup_t4.py && python tools/practice.py
 ```
+
+`setup_t4.py` installs the pinned stack (torch 2.12.0+cu126, transformers 5.15.1) and verifies the T4.
+`practice.py` also writes `results/summary.json` and `results/traces.json`.
 
 `tools/practice.py` runs baseline, optimized and ablation, 3 trials each, on both public workloads.
 Other tools:
@@ -47,6 +49,10 @@ python probes/lean_check.py                               # T4: bit-identity of 
     no logits for non-final chunks.
   - A warmup self-test checks bit-identity against the provided model and falls back to the
     Transformers forward if anything differs.
+- State across replays: every `make_engine` call starts with an empty queue, empty KV caches and an
+  empty prefix store. The per-process CUDA-graph runners keep only weights views and static
+  input/output buffers. Those buffers still hold the previous forward's activations, but every
+  forward overwrites them before reading, so nothing prompt-derived carries across trials.
 - `ablation`: the same engine with the Transformers forward (`TC_ABLATE=executor`; `prefix` and
   `scheduler` are also available).
 
