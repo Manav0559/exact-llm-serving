@@ -1,0 +1,153 @@
+"""Stress test inside the official evaluation envelope, on the real target (or a tiny CPU model).
+
+For each generated trace: oracle (Transformers, one request at a time) -> baseline replay -> optimized
+replay (fresh engine each, warmup first, peak memory reset). Prints one TCST line per trace with the
+exact fraction, judge-style score and guards, replay time, peak MiB, selftest and prefix counters.
+
+  python tools/stress.py --traces 10 --seed 1          # Colab T4
+  python tools/stress.py --cpu-tiny --traces 4         # CPU logic check
+"""
+import argparse
+import json
+import random
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "kit" / "benchmark"))
+
+from twoclocks import driver  # noqa: E402
+from twoclocks.model import oracle_tokens  # noqa: E402
+from twoclocks.variants import make_variant  # noqa: E402
+
+LENGTHS = [1, 2, 3, 17, 127, 128, 129, 200, 255, 256, 257, 384, 511, 512, 640, 767, 768]
+
+
+def text_pool(rng, vocab, cpu):
+    """Token streams to cut prompts from: rotated public text (realistic logits) + random ids."""
+    pools = []
+    if not cpu:
+        from transformers import AutoTokenizer
+        from twoclocks.model import TARGET, TARGET_REVISION
+        tok = AutoTokenizer.from_pretrained(TARGET, revision=TARGET_REVISION)
+        w = json.loads((ROOT / "kit" / "public-workloads.json").read_text())
+        recs = w["records"]
+        for i in range(len(recs)):
+            ids = tok.encode(w["common"] + "\n".join(recs[i:] + recs[:i]) + "\nNext entry:", add_special_tokens=False)
+            pools.append((ids * (800 // len(ids) + 2))[:800])
+    for _ in range(4):
+        pools.append([rng.randrange(vocab) for _ in range(800)])
+    return pools
+
+
+def make_prompt(rng, pools, prev):
+    L = rng.choice(LENGTHS + [rng.randint(1, 768)])
+    r = rng.random()
+    if prev and r < 0.2:
+        return list(rng.choice(prev))                                   # exact repeat
+    if prev and r < 0.4:
+        base = rng.choice(prev)
+        return base[:max(1, min(len(base), L))]                         # shared prefix / prefix of
+    if prev and r < 0.5:
+        base = list(rng.choice(prev))
+        if len(base) > 1:
+            i = rng.randrange(len(base))
+            base[i] = (base[i] + 1 + rng.randrange(50)) % 150000        # one-token near match
+        return base
+    pool = rng.choice(pools)
+    s = rng.randrange(0, 800 - L + 1)
+    return pool[s:s + L]
+
+
+def make_trace(rng, pools, pressure):
+    n = rng.randint(5, 24) if pressure else rng.randint(1, 24)
+    reqs, prev = [], []
+    for i in range(n):
+        p = make_prompt(rng, pools, prev)
+        prev.append(p)
+        if pressure and i < 4:
+            reqs.append(dict(request_id=f"s{i}", arrival_ms=0, prompt_ids=p, output_tokens=rng.randint(12, 64),
+                             steady=True))
+        else:
+            if pressure:
+                arr = 0 if i == 4 else rng.choice([0, 0, 40, 100, 160, rng.randint(0, 2000)])
+            else:
+                arr = rng.choice([0, 0, 0, 80, 160, rng.randint(0, 5000), rng.randint(0, 600)])
+            reqs.append(dict(request_id=f"q{i}", arrival_ms=arr, prompt_ids=p, output_tokens=rng.randint(1, 64)))
+    return reqs
+
+
+def replay(ctx, variant, reqs, pressure, cuda):
+    make = lambda: make_variant(ctx, variant)  # noqa: E731
+    driver.warmup(make)
+    if cuda:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    eng = make()
+    t = time.perf_counter()
+    rec = driver.run_replay(eng, reqs, pressure=pressure)
+    wall = time.perf_counter() - t
+    peak = torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else 0.0
+    tr = dict(peak_allocated_mib=round(peak, 1), token_ids=rec["token_ids"],
+              scheduled_arrival_ms=rec["scheduled_arrival_ms"], commit_ms=rec["commit_ms"])
+    return tr, wall, dict(getattr(eng, "counters", {}))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--traces", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--cpu-tiny", action="store_true")
+    a = ap.parse_args()
+    rng = random.Random(a.seed)
+    if a.cpu_tiny:
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_engine import tiny_model
+        model, device, vocab = tiny_model(5), "cpu", 512
+    else:
+        from twoclocks.model import load_target
+        model, device, vocab = load_target("cuda"), "cuda", 150000
+    eos = model.generation_config.eos_token_id if hasattr(model, "generation_config") else 0
+    eos = eos[0] if isinstance(eos, list) else (eos or 0)
+    ctx = SimpleNamespace(target=model, device=device, eos_id=int(eos), max_active=8)
+    pools = text_pool(rng, vocab, a.cpu_tiny)
+    totals = {False: [], True: []}
+    for t in range(a.traces):
+        pressure = t % 2 == 1
+        reqs = make_trace(rng, pools, pressure)
+        oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device=device) for r in reqs}
+        steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
+        mb_tr, wb, _ = replay(ctx, "baseline", reqs, pressure, device == "cuda")
+        mo_tr, wo, co = replay(ctx, "optimized", reqs, pressure, device == "cuda")
+        mb = driver.trial_metrics(mb_tr, steady, oracle)
+        mo = driver.trial_metrics(mo_tr, steady, oracle)
+        sc = driver.score_family([mb], [mo], pressure)
+        totals[pressure].append(sc["score"])
+        bad = [k for k in oracle if mo_tr["token_ids"][k] != oracle[k]]
+        first_bad = None
+        if bad:
+            k = bad[0]
+            got, exp = mo_tr["token_ids"][k], oracle[k]
+            pos = next(i for i, (x, y) in enumerate(zip(got, exp)) if x != y) if len(got) == len(exp) else -1
+            first_bad = dict(rid=k, pos=pos, got=got[pos] if pos >= 0 else None, exp=exp[pos] if pos >= 0 else None,
+                             prompt_len=len(next(r for r in reqs if r["request_id"] == k)["prompt_ids"]))
+        lens = sorted(len(r["prompt_ids"]) for r in reqs)
+        print("TCST", json.dumps(dict(
+            trace=t, family="pressure" if pressure else "burst", n=len(reqs), prompt_len_min_max=[lens[0], lens[-1]],
+            exact_opt=mo["exact_fraction"], exact_base=mb["exact_fraction"], first_bad=first_bad,
+            ratio=round(sc["ratio"], 3), score=round(sc["score"], 2), guard_makespan=sc["guard_makespan"],
+            guard_ttft=sc["guard_ttft"], wall_s=[round(wb, 1), round(wo, 1)], peak_mib=mo_tr["peak_allocated_mib"],
+            selftest=co.get("fast_selftest"), prefix_reused=co.get("prefix_chunks_reused"),
+            full_hits=co.get("full_prompt_hits"))), flush=True)
+    for fam, xs in (("burst", totals[False]), ("pressure", totals[True])):
+        if xs:
+            print("TCST_SUMMARY", fam, "mean_score", round(sum(xs) / len(xs), 2), "n", len(xs), flush=True)
+
+
+if __name__ == "__main__":
+    main()
