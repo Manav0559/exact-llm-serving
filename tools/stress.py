@@ -116,6 +116,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--traces", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--skip", type=int, default=0, help="generate but do not run the first N traces")
     ap.add_argument("--cpu-tiny", action="store_true")
     ap.add_argument("--policies", default="round",
                     help="comma list of optimized policies to compare on the same traces, e.g. "
@@ -138,11 +139,17 @@ def main():
     for t in range(a.traces):
         pressure = t % 2 == 1
         reqs = make_trace(rng, pools, pressure)
+        if t < a.skip:
+            continue
         oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device=device) for r in reqs}
         steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
         mb_tr, wb, _ = replay(ctx, "baseline", reqs, pressure, device == "cuda")
         mb = driver.trial_metrics(mb_tr, steady, oracle)
         lens = sorted(len(r["prompt_ids"]) for r in reqs)
+        if device == "cuda":
+            print("TCMEM", t, "alloc_mib", round(torch.cuda.memory_allocated() / 2 ** 20), "reserved_mib",
+                  round(torch.cuda.memory_reserved() / 2 ** 20), "n", len(reqs), "max_out",
+                  max(r["output_tokens"] for r in reqs), flush=True)
         for pol in pols:
             set_policy(pol)
             mo_tr, wo, co = replay(ctx, "optimized", reqs, pressure, device == "cuda")
