@@ -82,6 +82,17 @@ def make_trace(rng, pools, pressure):
     return reqs
 
 
+def set_policy(spec):
+    """'round' | 'deadline:<G ms>' | 'roundplus:<extra>' -> the env knobs make_variant reads."""
+    import os
+    kind, _, arg = spec.partition(":")
+    os.environ["TC_POLICY"] = kind
+    if kind == "deadline" and arg:
+        os.environ["TC_GAP_MS"] = arg
+    if kind == "roundplus" and arg:
+        os.environ["TC_EXTRA"] = arg
+
+
 def replay(ctx, variant, reqs, pressure, cuda):
     make = lambda: make_variant(ctx, variant)  # noqa: E731
     driver.warmup(make)
@@ -95,7 +106,10 @@ def replay(ctx, variant, reqs, pressure, cuda):
     peak = torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else 0.0
     tr = dict(peak_allocated_mib=round(peak, 1), token_ids=rec["token_ids"],
               scheduled_arrival_ms=rec["scheduled_arrival_ms"], commit_ms=rec["commit_ms"])
-    return tr, wall, dict(getattr(eng, "counters", {}))
+    c = dict(getattr(eng, "counters", {}))
+    pol = getattr(eng, "policy", None)
+    c["built_policy"] = f"{type(pol).__name__}(G={getattr(pol, 'G', '-')},extra={getattr(pol, 'extra', '-')})"
+    return tr, wall, c
 
 
 def main():
@@ -103,6 +117,9 @@ def main():
     ap.add_argument("--traces", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--cpu-tiny", action="store_true")
+    ap.add_argument("--policies", default="round",
+                    help="comma list of optimized policies to compare on the same traces, e.g. "
+                         "round,deadline:150,deadline:250,roundplus:2")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     if a.cpu_tiny:
@@ -116,37 +133,43 @@ def main():
     eos = eos[0] if isinstance(eos, list) else (eos or 0)
     ctx = SimpleNamespace(target=model, device=device, eos_id=int(eos), max_active=8)
     pools = text_pool(rng, vocab, a.cpu_tiny)
-    totals = {False: [], True: []}
+    pols = [p.strip() for p in a.policies.split(",") if p.strip()]
+    totals = {p: {False: [], True: []} for p in pols}
     for t in range(a.traces):
         pressure = t % 2 == 1
         reqs = make_trace(rng, pools, pressure)
         oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device=device) for r in reqs}
         steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
         mb_tr, wb, _ = replay(ctx, "baseline", reqs, pressure, device == "cuda")
-        mo_tr, wo, co = replay(ctx, "optimized", reqs, pressure, device == "cuda")
         mb = driver.trial_metrics(mb_tr, steady, oracle)
-        mo = driver.trial_metrics(mo_tr, steady, oracle)
-        sc = driver.score_family([mb], [mo], pressure)
-        totals[pressure].append(sc["score"])
-        bad = [k for k in oracle if mo_tr["token_ids"][k] != oracle[k]]
-        first_bad = None
-        if bad:
-            k = bad[0]
-            got, exp = mo_tr["token_ids"][k], oracle[k]
-            pos = next(i for i, (x, y) in enumerate(zip(got, exp)) if x != y) if len(got) == len(exp) else -1
-            first_bad = dict(rid=k, pos=pos, got=got[pos] if pos >= 0 else None, exp=exp[pos] if pos >= 0 else None,
-                             prompt_len=len(next(r for r in reqs if r["request_id"] == k)["prompt_ids"]))
         lens = sorted(len(r["prompt_ids"]) for r in reqs)
-        print("TCST", json.dumps(dict(
-            trace=t, family="pressure" if pressure else "burst", n=len(reqs), prompt_len_min_max=[lens[0], lens[-1]],
-            exact_opt=mo["exact_fraction"], exact_base=mb["exact_fraction"], first_bad=first_bad,
-            ratio=round(sc["ratio"], 3), score=round(sc["score"], 2), guard_makespan=sc["guard_makespan"],
-            guard_ttft=sc["guard_ttft"], wall_s=[round(wb, 1), round(wo, 1)], peak_mib=mo_tr["peak_allocated_mib"],
-            selftest=co.get("fast_selftest"), prefix_reused=co.get("prefix_chunks_reused"),
-            full_hits=co.get("full_prompt_hits"))), flush=True)
-    for fam, xs in (("burst", totals[False]), ("pressure", totals[True])):
-        if xs:
-            print("TCST_SUMMARY", fam, "mean_score", round(sum(xs) / len(xs), 2), "n", len(xs), flush=True)
+        for pol in pols:
+            set_policy(pol)
+            mo_tr, wo, co = replay(ctx, "optimized", reqs, pressure, device == "cuda")
+            mo = driver.trial_metrics(mo_tr, steady, oracle)
+            sc = driver.score_family([mb], [mo], pressure)
+            totals[pol][pressure].append(sc["score"])
+            bad = [k for k in oracle if mo_tr["token_ids"][k] != oracle[k]]
+            first_bad = None
+            if bad:
+                k = bad[0]
+                got, exp = mo_tr["token_ids"][k], oracle[k]
+                pos = next(i for i, (x, y) in enumerate(zip(got, exp)) if x != y) if len(got) == len(exp) else -1
+                first_bad = dict(rid=k, pos=pos, got=got[pos] if pos >= 0 else None, exp=exp[pos] if pos >= 0 else None,
+                                 prompt_len=len(next(r for r in reqs if r["request_id"] == k)["prompt_ids"]))
+            print("TCST", json.dumps(dict(
+                trace=t, policy=pol, family="pressure" if pressure else "burst", n=len(reqs),
+                prompt_len_min_max=[lens[0], lens[-1]],
+                exact_opt=mo["exact_fraction"], exact_base=mb["exact_fraction"], first_bad=first_bad,
+                ratio=round(sc["ratio"], 3), score=round(sc["score"], 2), guard_makespan=sc["guard_makespan"],
+                guard_ttft=sc["guard_ttft"], wall_s=[round(wb, 1), round(wo, 1)], peak_mib=mo_tr["peak_allocated_mib"],
+                selftest=co.get("fast_selftest"), built=co.get("built_policy"),
+                prefix_reused=co.get("prefix_chunks_reused"),
+                full_hits=co.get("full_prompt_hits"))), flush=True)
+    for pol in pols:
+        for fam, xs in (("burst", totals[pol][False]), ("pressure", totals[pol][True])):
+            if xs:
+                print("TCST_SUMMARY", pol, fam, "mean_score", round(sum(xs) / len(xs), 2), "n", len(xs), flush=True)
 
 
 if __name__ == "__main__":
