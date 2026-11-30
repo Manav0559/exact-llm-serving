@@ -1,0 +1,124 @@
+"""CPU tests: contract and exactness logic on a tiny random Qwen2 (no GPU, no download).
+
+Run: python tests/test_engine.py   (or pytest tests/)
+"""
+import json
+import random
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from twoclocks import driver  # noqa: E402
+from twoclocks.model import oracle_tokens  # noqa: E402
+
+
+def tiny_model(seed=0, vocab=512):
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    torch.manual_seed(seed)
+    cfg = Qwen2Config(vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=2048,
+                      tie_word_embeddings=True)
+    m = Qwen2ForCausalLM(cfg).eval()
+    with torch.no_grad():   # sharpen logits so greedy paths are not degenerate
+        m.lm_head.weight.mul_(8)
+    return m
+
+
+class FakeCanaryModel:
+    """Replays adapter-canary.json logits: row i = next-token logits after the prompt + i commits."""
+
+    def __init__(self, rows):
+        from transformers import Qwen2Config
+        self.rows = torch.tensor(rows, dtype=torch.float32)
+        self.n = 0
+        self.config = Qwen2Config(num_hidden_layers=1)
+
+    def __call__(self, input_ids, past_key_values=None, use_cache=True, **kw):
+        row = self.rows[self.n]   # the canary prompt fits one prefill chunk: forward i -> row i
+        self.n += 1
+        return SimpleNamespace(logits=row.expand(1, input_ids.shape[1], -1))
+
+
+def ctx_for(model, device="cpu"):
+    return SimpleNamespace(target=model, device=device, eos_id=0, max_active=8)
+
+
+def make(variant, model, device="cpu"):
+    import submission
+    return lambda: submission.make_engine(ctx_for(model, device), variant)
+
+
+def make_baseline(model, device="cpu"):
+    from twoclocks.variants import make_variant
+    return lambda: make_variant(ctx_for(model, device), "baseline")
+
+
+def test_canary():
+    c = json.loads((ROOT / "kit/adapter-canary.json").read_text())
+    for factory in ("baseline", "optimized", "ablation"):
+        m = FakeCanaryModel(c["next_token_logits"])
+        from twoclocks.variants import make_variant
+        eng = make_variant(ctx_for(m), factory)
+        rec = driver.run_replay(eng, [c["request"]])
+        assert rec["token_ids"][c["request"]["request_id"]] == c["expected_token_ids"], (factory, rec["token_ids"])
+
+
+def random_workload(rng, n, vocab, shared):
+    base = [rng.randrange(vocab) for _ in range(300)]
+    reqs = []
+    for i in range(n):
+        L = rng.choice([1, 2, 5, 37, 127, 128, 129, 200, 256, 300])
+        if shared and rng.random() < 0.6:
+            p = base[:L]                       # shared / repeated prefixes
+            if rng.random() < 0.3 and L > 3:
+                p = p[:-1] + [rng.randrange(vocab)]   # near match
+        else:
+            p = [rng.randrange(vocab) for _ in range(L)]
+        reqs.append(dict(request_id=f"r{i}", arrival_ms=rng.choice([0, 0, 5, 20, 40]),
+                         prompt_ids=p, output_tokens=rng.randint(1, 12)))
+    return reqs
+
+
+def check_exact(model, reqs, factory, pressure=False):
+    oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device="cpu") for r in reqs}
+    rec = driver.run_replay(factory(), reqs, pressure=pressure)
+    bad = [k for k in oracle if rec["token_ids"][k] != oracle[k]]
+    assert not bad, f"inexact: {bad}"
+    return rec
+
+
+def test_exact_random():
+    model = tiny_model()
+    rng = random.Random(1)
+    for trial in range(4):
+        reqs = random_workload(rng, rng.randint(1, 14), 512, shared=trial % 2 == 0)
+        for name in ("baseline", "optimized", "ablation"):
+            from twoclocks.variants import make_variant
+            check_exact(model, reqs, lambda: make_variant(ctx_for(model), name))
+
+
+def test_pressure_trigger_and_queue():
+    model = tiny_model(2)
+    rng = random.Random(3)
+    steady = [dict(request_id=f"s{i}", arrival_ms=0, prompt_ids=[rng.randrange(512) for _ in range(40)],
+                   output_tokens=12, steady=True) for i in range(4)]
+    longs = [dict(request_id=f"l{i}", arrival_ms=[0, 0, 10, 10, 30, 30, 50, 50][i],
+                  prompt_ids=[rng.randrange(512) for _ in range(300)], output_tokens=5) for i in range(8)]
+    from twoclocks.variants import make_variant
+    for name in ("baseline", "optimized"):
+        rec = check_exact(model, steady + longs, lambda: make_variant(ctx_for(model), name), pressure=True)
+        assert rec["trigger_ms"] is not None
+        for lr in longs:
+            assert rec["scheduled_arrival_ms"][lr["request_id"]] >= rec["trigger_ms"]
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

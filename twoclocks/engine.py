@@ -1,0 +1,193 @@
+"""Inference engine: request state, admission, a pluggable scheduling policy, exact prefix reuse.
+
+Exactness rule used throughout: every forward a request sees has the same shape and inputs as in
+the judge's single-request oracle (B=1, 128-token prefill chunks aligned to position 0, then one
+token per decode), so its logits are bit-identical and the greedy tokens match.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+import torch
+
+from .model import CHUNK, chunk_spans, new_cache
+
+Emit = Callable[[str, int], None]
+
+
+@dataclass
+class Req:
+    rid: str
+    prompt: list[int]
+    n_out: int
+    seq: int                      # arrival order inside the engine
+    spans: list[tuple[int, int]] = field(default_factory=list)
+    next_span: int = 0            # index of the next prefill span to run
+    out: list[int] = field(default_factory=list)
+    cache: object = None
+    pending_tok: torch.Tensor | None = None   # device argmax not yet committed
+    admitted_at: float = 0.0
+    last_commit: float | None = None
+
+    @property
+    def prefilling(self):
+        return self.next_span < len(self.spans)
+
+    @property
+    def decoding(self):
+        return not self.prefilling and len(self.out) < self.n_out
+
+    @property
+    def finished(self):
+        return len(self.out) >= self.n_out
+
+    def chunks_left(self):
+        return len(self.spans) - self.next_span
+
+
+class PrefixStore:
+    """Exact chunk-aligned prefix reuse within one replay.
+
+    After a request runs prefill span [s, e), the KV of tokens [0, e) and the argmax of the logits at
+    position e-1 are a pure function of prompt[:e] (spans are aligned to 0). Any later prompt whose
+    span list contains [s, e) with the same prefix can start from that state, bit-identically.
+    Tensors are shared by reference: DynamicCache appends with torch.cat, never in place.
+    """
+
+    def __init__(self, max_tokens: int = 200_000):
+        self.snap: dict[tuple, tuple[list, torch.Tensor]] = {}
+        self.max_tokens = max_tokens
+        self.tokens = 0
+        self.hits_chunks = 0
+
+    def put(self, prefix: list[int], cache, argmax_dev: torch.Tensor):
+        key = tuple(prefix)
+        if key in self.snap or self.tokens + len(prefix) > self.max_tokens:
+            return
+        kv = [(lay.keys, lay.values) for lay in cache.layers]
+        self.snap[key] = (kv, argmax_dev)
+        self.tokens += len(prefix)
+
+    def longest(self, prompt: list[int], spans: list[tuple[int, int]]):
+        """Return (span_index_reached, kv, argmax) for the longest stored span end, else None."""
+        for i in range(len(spans) - 1, -1, -1):
+            hit = self.snap.get(tuple(prompt[:spans[i][1]]))
+            if hit is not None:
+                return i + 1, hit[0], hit[1]
+        return None
+
+
+class SoloExecutor:
+    """One request per forward, exactly the oracle's call pattern."""
+
+    def __init__(self, model, device):
+        self.model, self.device = model, device
+        self.forwards = 0
+
+    @torch.inference_mode()
+    def run(self, req: Req, ids: list[int]) -> torch.Tensor:
+        x = torch.tensor([ids], dtype=torch.long, device=self.device)
+        out = self.model(input_ids=x, past_key_values=req.cache, use_cache=True)
+        self.forwards += 1
+        return torch.argmax(out.logits[0, -1], dim=-1)   # first max = lowest id
+
+
+class Engine:
+    """Holds queue + active set; each step asks the policy for actions and executes them."""
+
+    def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None):
+        self.model, self.device, self.max_active = model, device, max_active
+        self.exec = SoloExecutor(model, device)
+        self.policy = policy
+        self.store = PrefixStore() if prefix_cache else None
+        self.queue: list[Req] = []
+        self.active: list[Req] = []
+        self.n_seen = 0
+        self.clock = clock or (lambda: 0.0)
+        self.counters = dict(forwards_prefill=0, forwards_decode=0, prefix_chunks_reused=0, full_prompt_hits=0)
+        self.trace: list[tuple] = []          # (t, action, rid) for analysis
+
+    # ---------------------------------------------------------------- admission
+    def _admit(self):
+        while len(self.active) < self.max_active and self.queue:
+            r = self.policy.pick_admit(self.queue, self)
+            self.queue.remove(r)
+            r.cache = new_cache(self.model)
+            r.spans = chunk_spans(len(r.prompt), CHUNK)
+            r.admitted_at = self.clock()
+            if self.store is not None:
+                hit = self.store.longest(r.prompt, r.spans)
+                if hit is not None:
+                    n, kv, am = hit
+                    for li, (k, v) in enumerate(kv):
+                        r.cache.update(k, v, li)
+                    r.next_span = n
+                    self.counters["prefix_chunks_reused"] += n
+                    if n == len(r.spans):
+                        r.pending_tok = am
+                        self.counters["full_prompt_hits"] += 1
+            self.active.append(r)
+
+    # ---------------------------------------------------------------- actions
+    def prefill_chunk(self, r: Req, emit: Emit):
+        s, e = r.spans[r.next_span]
+        am = self.exec.run(r, r.prompt[s:e])
+        r.next_span += 1
+        self.counters["forwards_prefill"] += 1
+        if self.store is not None:
+            self.store.put(r.prompt[:e], r.cache, am)
+        if not r.prefilling:
+            r.pending_tok = am
+            self.commit(r, emit)
+        self.trace.append((self.clock(), "P", r.rid))
+
+    def decode(self, r: Req, emit: Emit):
+        am = self.exec.run(r, [r.out[-1]])
+        self.counters["forwards_decode"] += 1
+        r.pending_tok = am
+        self.commit(r, emit)
+        self.trace.append((self.clock(), "D", r.rid))
+
+    def commit(self, r: Req, emit: Emit):
+        tok = int(r.pending_tok.item())    # host-ready
+        r.pending_tok = None
+        r.out.append(tok)
+        r.last_commit = self.clock()
+        emit(r.rid, tok)
+
+    # ---------------------------------------------------------------- driver entry point
+    def step(self, arrivals: list[dict], emit: Emit) -> None:
+        for a in arrivals:
+            self.queue.append(Req(a["request_id"], list(a["prompt_ids"]), int(a["output_tokens"]), self.n_seen))
+            self.n_seen += 1
+        self._admit()
+        # full-prompt prefix hits commit their first token immediately
+        for r in self.active:
+            if r.pending_tok is not None and not r.out:
+                self.commit(r, emit)
+        self.policy.run_step(self, emit)
+        self.active = [r for r in self.active if not r.finished]
+        self._admit()
+        for r in self.active:
+            if r.pending_tok is not None and not r.out:
+                self.commit(r, emit)
+
+
+class BaselinePolicy:
+    """The published target-only reference: FIFO admission; each step decodes every decoding request
+    once in admission order, then runs one 128-token chunk for the oldest request still in prefill."""
+
+    name = "baseline"
+
+    def pick_admit(self, queue, eng):
+        return queue[0]
+
+    def run_step(self, eng: Engine, emit: Emit):
+        for r in list(eng.active):
+            if r.decoding and r.out:
+                eng.decode(r, emit)
+        for r in eng.active:
+            if r.prefilling:
+                eng.prefill_chunk(r, emit)
+                break
