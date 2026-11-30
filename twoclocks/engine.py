@@ -11,7 +11,7 @@ from typing import Callable
 
 import torch
 
-from .model import CHUNK, chunk_spans, new_cache
+from .model import CHUNK, call_kwargs, chunk_spans, final_logits_mode, new_cache
 
 Emit = Callable[[str, int], None]
 
@@ -90,7 +90,7 @@ class SoloExecutor:
     @torch.inference_mode()
     def run(self, req: Req, ids: list[int], final: bool = True) -> torch.Tensor:
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
-        out = self.model(input_ids=x, past_key_values=req.cache, use_cache=True)
+        out = self.model(input_ids=x, past_key_values=req.cache, use_cache=True, **call_kwargs(len(ids)))
         self.forwards += 1
         return torch.argmax(out.logits[0, -1], dim=-1)   # first max = lowest id
 
@@ -140,12 +140,13 @@ class FastExecutor:
             am = self.g1.run(ids, req.cache).clone()
             self.last_logits = self.g1.logits
             return am
-        if len(ids) == 128 and self.g128 is not None:
+        last_only = final_logits_mode() == "last"
+        if len(ids) == 128 and self.g128 is not None and not last_only:
             am = self.g128.run(ids, req.cache).clone()
             self.last_logits = self.g128.logits
             return am
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
-        logits = self.lean.forward(x, req.cache, all_logits=True)
+        logits = self.lean.forward(x, req.cache, all_logits=not last_only)
         self.last_logits = logits
         return torch.argmax(logits[0, -1], dim=-1)
 

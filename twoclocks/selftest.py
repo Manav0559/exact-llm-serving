@@ -13,7 +13,7 @@ import random
 
 import torch
 
-from .model import chunk_spans, new_cache
+from .model import call_kwargs, chunk_spans, new_cache
 
 
 @torch.inference_mode()
@@ -27,7 +27,7 @@ def _one(model, device, ex, prompt, tag):
     for j, (s, e) in enumerate(spans):
         final = j == len(spans) - 1
         x = torch.tensor([prompt[s:e]], dtype=torch.long, device=device)
-        a = model(input_ids=x, past_key_values=ref_cache, use_cache=True).logits
+        a = model(input_ids=x, past_key_values=ref_cache, use_cache=True, **call_kwargs(e - s)).logits
         ex.run(req, prompt[s:e], final=final)
         if final and not torch.equal(a, ex.last_logits):
             return f"fail:{tag}:final-chunk@{s}"

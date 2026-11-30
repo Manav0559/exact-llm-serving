@@ -29,7 +29,8 @@ def checked_executor(model, device, executor: str) -> tuple[str, str]:
     Transformers path ("solo") on any mismatch or error. Returns (executor_to_use, selftest_result)."""
     if not executor.startswith("fast"):
         return executor, "n/a"
-    key = (id(model), executor)
+    from .model import final_logits_mode
+    key = (id(model), executor, final_logits_mode())
     if key not in _SELFTEST:
         from .engine import FastExecutor
         from .selftest import fast_selftest
@@ -104,6 +105,8 @@ def make_variant(context, variant: str):
         policy = BaselinePolicy() if kind != "round" else DeadlinePolicy(decode_ms=td, chunk_ms=tc)
     eng = Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
                  executor=executor)
+    from .model import final_logits_mode
     eng.counters["fast_selftest"] = selftest
+    eng.counters["final_logits"] = final_logits_mode()
     eng.counters["calib_decode_ms"], eng.counters["calib_chunk_ms"] = round(td, 2), round(tc, 2)
     return eng

@@ -223,6 +223,29 @@ def test_nonfinal_boundary_prefix_and_aligned_lengths():
             os.environ.pop("TC_EXECUTOR", None)
 
 
+def test_final_logits_last_convention():
+    """TC_FINAL_LOGITS=last (oracle uses logits_to_keep=1): every executor and the selftest follow it,
+    and outputs match an oracle computed under the same convention."""
+    import os
+    from twoclocks.variants import make_variant
+    model = tiny_model(51)
+    rng = random.Random(52)
+    os.environ["TC_FINAL_LOGITS"] = "last"
+    try:
+        for mode in ("fast", "fast-eager"):
+            os.environ["TC_EXECUTOR"] = mode
+            try:
+                reqs = envelope_trace(rng, False)
+                for name in ("optimized", "ablation"):
+                    check_exact(model, reqs, lambda: make_variant(ctx_for(model), name))
+                e = make_variant(ctx_for(model), "optimized")
+                assert e.counters["fast_selftest"] == "ok" and e.counters["final_logits"] == "last", e.counters
+            finally:
+                os.environ.pop("TC_EXECUTOR", None)
+    finally:
+        os.environ.pop("TC_FINAL_LOGITS", None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

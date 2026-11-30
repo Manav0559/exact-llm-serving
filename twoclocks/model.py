@@ -6,11 +6,30 @@ numerics match the judge's single-request oracle.
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 TARGET = "Qwen/Qwen2.5-1.5B"
 TARGET_REVISION = "8faed761d45a263340a0528343f099c05c9a4323"
 CHUNK = 128
+
+
+def final_logits_mode() -> str:
+    """How the oracle computes a multi-token (prefill) forward's logits.
+    "all"  (default): the default Transformers call, lm_head on every row of the chunk.
+    "last": logits_to_keep=1, lm_head on the last row only (what generate() does).
+    The two can differ in fp16 bits on the T4, so the engine must use the judge's convention.
+    Read from the environment on every call (TC_FINAL_LOGITS) so tests can switch it."""
+    m = os.environ.get("TC_FINAL_LOGITS", "all")
+    if m not in ("all", "last"):
+        raise ValueError(f"TC_FINAL_LOGITS must be all or last, not {m!r}")
+    return m
+
+
+def call_kwargs(n_tokens: int) -> dict:
+    """Extra kwargs for a Transformers forward of n_tokens under the current convention."""
+    return {"logits_to_keep": 1} if n_tokens > 1 and final_logits_mode() == "last" else {}
 
 
 def load_target(device: str = "cuda"):
@@ -35,7 +54,7 @@ def argmax_lowest(logits_row: torch.Tensor) -> int:
 def forward(model, ids: list[int], cache, device: str = "cuda") -> torch.Tensor:
     """One forward of one request; returns the last-position logits row (fp16, on device)."""
     x = torch.tensor([ids], dtype=torch.long, device=device)
-    out = model(input_ids=x, past_key_values=cache, use_cache=True)
+    out = model(input_ids=x, past_key_values=cache, use_cache=True, **call_kwargs(len(ids)))
     return out.logits[0, -1]
 
 
