@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--no-probe", action="store_true")
     ap.add_argument("--no-main", action="store_true", help="skip the main practice run")
     ap.add_argument("--stress", type=int, default=0, help="run tools/stress.py with this many traces")
+    ap.add_argument("--official", action="store_true",
+                    help="official practice run: python tools/practice.py -> results/, then download a zip")
     a = ap.parse_args()
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip()
     zip_path = ROOT.parent / "06_colab" / "src.zip"
@@ -56,6 +58,10 @@ def main():
         ("code", f"import base64, io, zipfile, shutil, os\nshutil.rmtree('/content/src', ignore_errors=True)\nzipfile.ZipFile(io.BytesIO(base64.b64decode('{b64}'))).extractall('/content/src')\nprint('extracted code {sha}')"),
         ("code", "%cd /content/src\n!python -c \"import torch,transformers;assert torch.__version__=='2.12.0+cu126' and transformers.__version__=='5.15.1'\" 2>/dev/null || python kit/benchmark/setup_t4.py 2>&1 | tail -2"),
     ]
+    if a.official:
+        cells.append(("code", "!cd /content/src && python -u tools/practice.py 2>&1 | grep -vE 'Warning|warn' | tail -12 | cut -c1-300"))
+        cells.append(("code", "!cd /content/src && zip -qr /content/results.zip results && ls -la results\nfrom google.colab import files\nfiles.download('/content/results.zip')"))
+        a.no_probe, a.no_main = True, True
     if not a.no_probe:
         cells.append(("code", "!mkdir -p /content/out && cd /content/src && TC_OUT=/content/out python -u probes/lean_check.py > /content/out/lean.log 2>&1; grep -E '^\\[|Error|error' /content/out/lean.log | cut -c1-1500"))
     if a.stress:

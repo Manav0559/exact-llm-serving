@@ -4,7 +4,8 @@ An inference engine for Qwen2.5-1.5B (FP16) that serves requests arriving over t
 - It cuts time to first token and the pauses between streamed tokens.
 - It keeps every output token identical to a single-request greedy reference.
 
-Work in progress.
+Status: engine design frozen (30 Nov). Verified on a Colab T4: bit-identical output on every public
+request and on 10 generated traces spanning the official input bounds.
 
 ## Layout
 
@@ -23,11 +24,31 @@ Work in progress.
 
 ## Run
 
+On a Colab T4, from the repository root:
+
 ```bash
-pip install -r kit/benchmark/requirements-t4.txt      # on a Colab T4: python kit/benchmark/setup_t4.py
-python tools/practice.py                              # -> results/practice.json, summary.json, traces.json
-python tests/test_engine.py                           # CPU tests
+python kit/benchmark/setup_t4.py      # pinned torch 2.12.0+cu126 / transformers 5.15.1, verifies the T4
+python tools/practice.py              # reproduces results/practice.json (+ summary.json, traces.json)
 ```
+
+`tools/practice.py` runs baseline, optimized and ablation, 3 trials each, on both public workloads.
+Other tools:
+
+```bash
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2)
+python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
+python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
+```
+
+## Variants
+
+- `optimized`: reference round order + fast executor + exact prefix reuse.
+  - Fast executor: lean op-for-op forward; CUDA-graph segments for decode and full 128-token chunks;
+    no logits for non-final chunks.
+  - A warmup self-test checks bit-identity against the provided model and falls back to the
+    Transformers forward if anything differs.
+- `ablation`: the same engine with the Transformers forward (`TC_ABLATE=executor`; `prefix` and
+  `scheduler` are also available).
 
 ## Key design constraint
 
