@@ -170,6 +170,36 @@ def test_fast_executor_is_used_and_prefix_hits():
     assert eng.counters["full_prompt_hits"] >= 2 and eng.counters["prefix_chunks_reused"] >= 4, eng.counters
 
 
+def test_segment_runner_eager_matches_transformers():
+    """The graph runner's logic (manual KV cat, masked chunk path, single copy) run eagerly on CPU must
+    equal the Transformers forward bit for bit, including after a prefix-restored cache."""
+    from twoclocks.engine import FastExecutor
+    from twoclocks.selftest import fast_selftest
+    for seed in (21, 22):
+        model = tiny_model(seed)
+        res = fast_selftest(model, "cpu", lambda: FastExecutor(model, "cpu", runner_mode="eager"))
+        assert res == "ok", res
+
+
+def test_variants_with_eager_runners_exact():
+    import os
+    from twoclocks.variants import make_variant
+    os.environ["TC_EXECUTOR"] = "fast-eager"
+    try:
+        model = tiny_model(31)
+        rng = random.Random(32)
+        for t in range(3):
+            pressure = t == 1
+            reqs = envelope_trace(rng, pressure)
+            eng_counters = {}
+            for name in ("optimized", "ablation"):
+                rec = check_exact(model, reqs, lambda: make_variant(ctx_for(model), name), pressure=pressure)
+            e = make_variant(ctx_for(model), "optimized")
+            assert e.counters["fast_selftest"] == "ok", e.counters
+    finally:
+        os.environ.pop("TC_EXECUTOR", None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

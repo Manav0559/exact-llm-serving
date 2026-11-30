@@ -25,13 +25,14 @@ from .lean import LeanQwen2, _repeat_kv, _rotate_half
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
 
-def get_runner(model, L: int) -> "SegmentRunner":
-    """Graphs hold no request state, so one capture per (model, L) is reused across fresh engines."""
-    key = (id(model), L)
+def get_runner(model, L: int, eager: bool = False) -> "SegmentRunner":
+    """Graphs hold no request state, so one capture per (model, L) is reused across fresh engines.
+    eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic)."""
+    key = (id(model), L, eager)
     if key not in _CACHE:
         lean = _CACHE[(id(model), "lean")] if (id(model), "lean") in _CACHE else LeanQwen2(model)
         _CACHE[(id(model), "lean")] = lean
-        _CACHE[key] = SegmentRunner(lean, L)
+        _CACHE[key] = SegmentRunner(lean, L, eager=eager)
     return _CACHE[key]
 
 
@@ -40,8 +41,8 @@ def get_graph_decoder(model) -> "SegmentRunner":
 
 
 class SegmentRunner:
-    def __init__(self, lean: LeanQwen2, L: int):
-        self.l, self.L = lean, L
+    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False):
+        self.l, self.L, self.eager = lean, L, eager
         dev = lean.embed.device
         n = len(lean.layers)
         self.n = n
@@ -54,9 +55,10 @@ class SegmentRunner:
         self.argmax = None
         self.logits = None
         self.graphs = []
-        self.pool = torch.cuda.graph_pool_handle()
         self.arange = torch.arange(L, device=dev)
-        self._capture()
+        if not eager:
+            self.pool = torch.cuda.graph_pool_handle()
+            self._capture()
 
     def _pre(self, i, h):
         lw = self.l.layers[i]
@@ -129,7 +131,7 @@ class SegmentRunner:
         is_causal = L > 1 and mask is None
         first = past == 0
         for i in range(self.n):
-            self.graphs[i].replay()
+            self._replay(i)
             lay = layers[i]
             if first and not getattr(lay, "is_initialized", False):
                 k, v = cache.update(self.k[i], self.v[i], i)       # lazy init on first use
@@ -145,8 +147,14 @@ class SegmentRunner:
                                                    attn_mask=mask, dropout_p=0.0, scale=l.scaling,
                                                    is_causal=False)
             self.attn_in_v[i].copy_(o.transpose(1, 2))
-        self.graphs[-1].replay()
+        self._replay(self.n)
         return self.argmax
+
+    def _replay(self, i):
+        if self.eager:
+            self._seg(i)
+        else:
+            self.graphs[i].replay()
 
     def step(self, token, cache):
         """Decode compatibility wrapper (L=1)."""

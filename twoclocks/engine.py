@@ -99,7 +99,9 @@ class FastExecutor:
     (twoclocks/graphs.py); a partial last chunk runs lean eager. Bit-identity with the
     Transformers path is checked on the T4 by probes/lean_check.py."""
 
-    def __init__(self, model, device, use_graphs: bool = True):
+    def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None):
+        """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
+        CUDA graphs (CPU tests of the runner logic)."""
         from .graphs import _CACHE
         from .lean import LeanQwen2
         key = (id(model), "lean")
@@ -108,11 +110,12 @@ class FastExecutor:
         self.device = device
         self.g1 = self.g128 = None
         self.graph_error = None
-        if use_graphs and str(device).startswith("cuda"):
+        eager = runner_mode == "eager"
+        if use_graphs and (str(device).startswith("cuda") or eager):
             try:
                 from .graphs import get_runner
-                self.g1 = get_runner(model, 1)
-                self.g128 = get_runner(model, 128)
+                self.g1 = get_runner(model, 1, eager=eager)
+                self.g128 = get_runner(model, 128, eager=eager)
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
@@ -122,11 +125,16 @@ class FastExecutor:
     def run(self, req: Req, ids: list[int]) -> torch.Tensor:
         self.forwards += 1
         if len(ids) == 1 and self.g1 is not None:
-            return self.g1.run(ids, req.cache).clone()
+            am = self.g1.run(ids, req.cache).clone()
+            self.last_logits = self.g1.logits
+            return am
         if len(ids) == 128 and self.g128 is not None:
-            return self.g128.run(ids, req.cache).clone()
+            am = self.g128.run(ids, req.cache).clone()
+            self.last_logits = self.g128.logits
+            return am
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
         logits = self.lean.forward(x, req.cache, all_logits=True)
+        self.last_logits = logits
         return torch.argmax(logits[0, -1], dim=-1)
 
 
@@ -137,7 +145,12 @@ class Engine:
                  cache_factory=None, executor: str = "solo"):
         self.model, self.device, self.max_active = model, device, max_active
         self.cache_factory = cache_factory or (lambda: new_cache(model))
-        self.exec = FastExecutor(model, device) if executor == "fast" else SoloExecutor(model, device)
+        if executor == "fast":
+            self.exec = FastExecutor(model, device)
+        elif executor == "fast-eager":
+            self.exec = FastExecutor(model, device, runner_mode="eager")
+        else:
+            self.exec = SoloExecutor(model, device)
         self.policy = policy
         self.store = PrefixStore() if prefix_cache else None
         self.queue: list[Req] = []

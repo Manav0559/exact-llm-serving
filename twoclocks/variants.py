@@ -21,6 +21,25 @@ def _is_qwen(model) -> bool:
 
 
 _COSTS: dict[int, tuple[float, float]] = {}
+_SELFTEST: dict[tuple, str] = {}
+
+
+def checked_executor(model, device, executor: str) -> tuple[str, str]:
+    """Run the bit-identity self-test once per process for fast executors; fall back to the
+    Transformers path ("solo") on any mismatch or error. Returns (executor_to_use, selftest_result)."""
+    if not executor.startswith("fast"):
+        return executor, "n/a"
+    key = (id(model), executor)
+    if key not in _SELFTEST:
+        from .engine import FastExecutor
+        from .selftest import fast_selftest
+        mode = "eager" if executor == "fast-eager" else None
+        try:
+            _SELFTEST[key] = fast_selftest(model, device, lambda: FastExecutor(model, device, runner_mode=mode))
+        except Exception as ex:            # any failure disables the fast path for this process
+            _SELFTEST[key] = f"fail:error:{type(ex).__name__}"
+    res = _SELFTEST[key]
+    return (executor if res == "ok" else "solo"), res
 
 
 def calibrate(model, device, executor: str) -> tuple[float, float]:
@@ -66,7 +85,8 @@ def make_variant(context, variant: str):
     if variant not in ("optimized", "ablation"):
         raise ValueError(f"unknown variant {variant!r}")
     ablate = os.environ.get("TC_ABLATE", "executor") if variant == "ablation" else None
-    executor = "fast" if _is_qwen(model) and ablate != "executor" else "solo"
+    executor = os.environ.get("TC_EXECUTOR", "fast") if _is_qwen(model) and ablate != "executor" else "solo"
+    executor, selftest = checked_executor(model, device, executor) if _is_qwen(model) else (executor, "n/a")
     td, tc = calibrate(model, device, executor) if _is_qwen(model) else (12.0, 25.0)
     kind = os.environ.get("TC_POLICY", "round")
     if kind == "deadline":
@@ -80,5 +100,8 @@ def make_variant(context, variant: str):
         policy = BaselinePolicy()
     if ablate == "scheduler":
         policy = BaselinePolicy() if kind != "round" else DeadlinePolicy(decode_ms=td, chunk_ms=tc)
-    return Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
-                  executor=executor)
+    eng = Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
+                 executor=executor)
+    eng.counters["fast_selftest"] = selftest
+    eng.counters["calib_decode_ms"], eng.counters["calib_chunk_ms"] = round(td, 2), round(tc, 2)
+    return eng
