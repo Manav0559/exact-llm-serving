@@ -104,7 +104,7 @@ class FastExecutor:
     Transformers path is checked on the T4 by probes/lean_check.py."""
 
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
-                 graph_decode: bool = True, graph_chunk: bool = True):
+                 graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
         runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
@@ -125,6 +125,9 @@ class FastExecutor:
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
+        from .lean import math_sdpa_available
+        # cached decode attention: default on for CUDA (where decode SDPA runs the math backend)
+        self.dec_attn = (str(device).startswith("cuda") if dec_attn is None else dec_attn) and math_sdpa_available()
         if not graph_decode:
             self.g1 = None
         if not graph_chunk:
@@ -136,6 +139,9 @@ class FastExecutor:
         """final=False marks a non-final prefill chunk: its logits are never used, so they are not
         computed (returns None); the KV cache is identical either way."""
         self.forwards += 1
+        self.lean.dec_attn = self.dec_attn          # runners/lean are shared per process: set per call
+        if self.g1 is not None:
+            self.g1.dec_attn = self.dec_attn
         if not final:
             if len(ids) == 128 and self.g128 is not None:
                 self.g128.run(ids, req.cache, need_logits=False)
@@ -160,12 +166,15 @@ class FastExecutor:
 
 
 def build_executor(model, device, spec: str):
-    """spec = "solo" | "fast" | "fast-eager", optionally followed by "/nochunkgraph" and/or
-    "/nodecodegraph" (one runner off; set by the tiered self-test in variants.checked_executor)."""
+    """spec = "solo" | "fast" | "fast-eager", optionally followed by "/nochunkgraph", "/nodecodegraph",
+    "/nodecattn" (one piece off; set by the tiered self-test in variants.checked_executor) or "/decattn"
+    (force cached decode attention on, e.g. for CPU tests)."""
     base, *flags = spec.split("/")
     if base in ("fast", "fast-eager"):
+        dec = False if "nodecattn" in flags else (True if "decattn" in flags else None)
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
-                            graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags)
+                            graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
+                            dec_attn=dec)
     return SoloExecutor(model, device)
 
 

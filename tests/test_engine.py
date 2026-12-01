@@ -324,6 +324,53 @@ def test_tiered_selftest_fallback():
     assert e.counters["fast_selftest"] == "ok" and e.counters["executor"] == "fast", e.counters
 
 
+def test_cached_decode_attention_matches_math_sdpa():
+    """cached_decode_attention == F.scaled_dot_product_attention forced to the math backend, bit for bit,
+    for every length across rebuilds and buffer growth (fp32 and fp16 inputs, GQA 6:1)."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from twoclocks.lean import DEC_ATTN_GROW, cached_decode_attention
+    import torch.nn.functional as F
+    from types import SimpleNamespace
+    torch.manual_seed(5)
+    for dtype in (torch.float32, torch.float16):
+        lay = SimpleNamespace()
+        k = torch.randn(1, 2, 37, 128).to(dtype)
+        v = torch.randn(1, 2, 37, 128).to(dtype)
+        for step in range(2 * DEC_ATTN_GROW + 5):
+            k = torch.cat([k, torch.randn(1, 2, 1, 128).to(dtype)], dim=-2)
+            v = torch.cat([v, torch.randn(1, 2, 1, 128).to(dtype)], dim=-2)
+            q = torch.randn(1, 12, 1, 128).to(dtype)
+            if step == 50:
+                lay = SimpleNamespace()                    # rebuild from the cache mid-way
+            with sdpa_kernel([SDPBackend.MATH]):
+                ref = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, scale=128 ** -0.5,
+                                                     is_causal=False, enable_gqa=True)
+            got = cached_decode_attention(lay, q, k, v, 128 ** -0.5, 6)
+            assert torch.equal(ref, got), (dtype, step)
+
+
+def test_engine_with_cached_decode_attention_exact():
+    """Force cached decode attention on (CPU tiny model, fp32): replays stay exact against the oracle,
+    because the oracle's CPU SDPA is checked by the selftest; here the engine path itself is exercised."""
+    import os
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from twoclocks.variants import make_variant, _SELFTEST
+    model = tiny_model(81)
+    rng = random.Random(82)
+    os.environ["TC_EXECUTOR"] = "fast-eager/decattn"
+    try:
+        with sdpa_kernel([SDPBackend.MATH]):
+            _SELFTEST.clear()
+            for t in range(2):
+                reqs = envelope_trace(rng, t == 1)
+                check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"), pressure=t == 1)
+            e = make_variant(ctx_for(model), "optimized")
+            assert e.counters["fast_selftest"] == "ok" and e.exec.dec_attn, e.counters
+    finally:
+        os.environ.pop("TC_EXECUTOR", None)
+        _SELFTEST.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

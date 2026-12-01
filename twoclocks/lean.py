@@ -14,6 +14,8 @@ Op-for-op mirror of modeling_qwen2.py + integrations/sdpa_attention.py for batch
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -29,6 +31,61 @@ def _repeat_kv(h, n_rep):
     if n_rep == 1:
         return h
     return h[:, :, None, :, :].expand(b, kvh, n_rep, s, d).reshape(b, kvh * n_rep, s, d)
+
+
+DEC_ATTN_GROW = 64          # buffer rows added beyond the current length on (re)allocation
+
+
+def math_sdpa_available() -> bool:
+    """The cached decode attention mirrors the math SDPA backend with fp32 upcast; it is only valid
+    while PyTorch upcasts fp16 inputs there (fp16_bf16_reduction_math_sdp_allowed() is False)."""
+    f = getattr(torch.backends.cuda, "fp16_bf16_reduction_math_sdp_allowed", None)
+    return f is not None and not f()
+
+
+def cached_decode_attention(lay, q, k, v, scaling: float, groups: int):
+    """Decode attention (q length 1, no mask, enable_gqa) computed exactly as PyTorch's math SDPA backend
+    (aten _scaled_dot_product_attention_math, torch 2.12), with its whole-cache elementwise work cached.
+
+    The math backend does, every decode: qf = q.float() * sf; Ke = repeat_interleave(k.float()) ;
+    attn = matmul(qf, Ke^T * sf); attn = _safe_softmax(attn); out = matmul(attn, repeat_interleave(v.float()))
+    .to(fp16), with sf = sqrt(scale) in double. Every element of Ke^T * sf and of the expanded V is an
+    elementwise function of one cached fp16 value, so the per-layer buffers below hold exactly those
+    values; only the new row is converted per decode. The matmuls receive the same values, shapes and
+    inner strides (only the batch stride differs: a slice of a larger buffer). Bit-identity on the T4 is
+    checked by the warmup self-test (own fallback tier) and probes/dec_attn_check.py.
+
+    lay: the request's cache layer (buffers live on it); k, v: the full cache after this step's append."""
+    S = k.shape[-2]
+    sf = math.sqrt(scaling)
+    nkv, hd = k.shape[1], k.shape[-1]
+    nh = nkv * groups
+    st = getattr(lay, "_tc_dec", None)
+    if st is None or st[2] != S - 1 or st[0].shape[2] < S:
+        cap = S + DEC_ATTN_GROW
+        kx = torch.empty(1, nh, cap, hd, dtype=torch.float32, device=k.device)
+        vx = torch.empty(1, nh, cap, hd, dtype=torch.float32, device=k.device)
+        if st is not None and st[2] == S - 1:                 # grow: copy the rows already built
+            kx[:, :, :S - 1].copy_(st[0][:, :, :S - 1])
+            vx[:, :, :S - 1].copy_(st[1][:, :, :S - 1])
+            n = S - 1
+        else:                                                 # (re)build from the fp16 cache
+            kx[:, :, :S].copy_(k.float().repeat_interleave(groups, dim=-3) * sf)
+            vx[:, :, :S].copy_(v.float().repeat_interleave(groups, dim=-3))
+            n = S
+        st = [kx, vx, n]
+        lay._tc_dec = st
+    kx, vx, n = st
+    if n == S - 1:                                            # append the new row
+        kr = kx[0, :, S - 1, :].view(nkv, groups, hd)
+        kr.copy_(k[0, :, S - 1, :].view(nkv, 1, hd).expand(nkv, groups, hd))
+        kr.mul_(sf)
+        vx[0, :, S - 1, :].view(nkv, groups, hd).copy_(v[0, :, S - 1, :].view(nkv, 1, hd).expand(nkv, groups, hd))
+        st[2] = S
+    qf = q.float() * sf
+    attn = torch.matmul(qf, kx[:, :, :S].transpose(-2, -1))
+    attn = torch._safe_softmax(attn, -1)
+    return torch.matmul(attn, vx[:, :, :S]).to(q.dtype)
 
 
 class LeanQwen2:
@@ -54,6 +111,7 @@ class LeanQwen2:
                                 lay.post_attention_layernorm.weight, m.gate_proj.weight, m.up_proj.weight,
                                 m.down_proj.weight))
         self.dtype = self.embed.dtype
+        self.dec_attn = False         # cached decode attention (set by FastExecutor)
 
     def _rms(self, x, w):
         xf = x.to(torch.float32)
@@ -101,7 +159,9 @@ class LeanQwen2:
             k, v = cache.update(k, v, li)
             if not need_logits and li == len(self.layers) - 1:
                 return None
-            if mask is None:
+            if L == 1 and self.dec_attn:
+                o = cached_decode_attention(cache.layers[li], q, k, v, self.scaling, self.groups)
+            elif mask is None:
                 o = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, scale=self.scaling,
                                                    is_causal=is_causal, enable_gqa=True)
             else:

@@ -20,7 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .lean import LeanQwen2, _repeat_kv, _rotate_half
+from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_decode_attention
 
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
@@ -43,6 +43,7 @@ def get_graph_decoder(model) -> "SegmentRunner":
 class SegmentRunner:
     def __init__(self, lean: LeanQwen2, L: int, eager: bool = False):
         self.l, self.L, self.eager = lean, L, eager
+        self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
         dev = lean.embed.device
         n = len(lean.layers)
         self.n = n
@@ -142,7 +143,9 @@ class SegmentRunner:
                 k, v = lay.keys, lay.values
             if not need_logits and i == self.n - 1:
                 return None
-            if mask is None:
+            if L == 1 and self.dec_attn:
+                o = cached_decode_attention(lay, self.q[i], k, v, l.scaling, l.groups)
+            elif mask is None:
                 o = F.scaled_dot_product_attention(self.q[i], k, v, attn_mask=None, dropout_p=0.0,
                                                    scale=l.scaling, is_causal=is_causal, enable_gqa=True)
             else:

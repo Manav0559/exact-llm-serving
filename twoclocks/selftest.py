@@ -4,7 +4,8 @@ Runs once per process inside the first make_engine call (the judge's warmup), on
 prompts (seeded token ids, never request data). Covers:
   - a 300-token prompt: non-final full chunks (logits skipped), then a partial final chunk;
   - a 256-token prompt: a non-final chunk, then a FULL 128-token final chunk;
-  - decodes after each prompt, the final KV caches, and a cache restored from a prefix snapshot.
+  - decodes after each prompt (70 after the first: crosses the cached-attention buffer growth),
+    the final KV caches, and a cache restored from a prefix snapshot.
 Only logits that are ever used are compared: final prefill chunks and decodes.
 """
 from __future__ import annotations
@@ -17,7 +18,7 @@ from .model import call_kwargs, chunk_spans, new_cache
 
 
 @torch.inference_mode()
-def _one(model, device, ex, prompt, tag):
+def _one(model, device, ex, prompt, tag, n_decode: int = 4):
     from .engine import Req
     ref_cache = new_cache(model)
     req = Req("selftest-" + tag, prompt, 5, 0)
@@ -35,7 +36,7 @@ def _one(model, device, ex, prompt, tag):
         if e == 128:
             snapshot = [(lay.keys, lay.values) for lay in req.cache.layers]
         tok = int(torch.argmax(a[0, -1]))
-    for i in range(4):
+    for i in range(n_decode):
         x = torch.tensor([[tok]], dtype=torch.long, device=device)
         a = model(input_ids=x, past_key_values=ref_cache, use_cache=True).logits
         ex.run(req, [tok])
@@ -61,8 +62,9 @@ def fast_selftest(model, device, make_executor) -> str:
     rng = random.Random(1234)
     vocab = min(int(model.config.vocab_size), 150_000)
     ex = make_executor()
-    for n, tag in ((300, "p300"), (256, "p256")):
-        res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag)
+    from .lean import DEC_ATTN_GROW
+    for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4)):
+        res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag, nd)
         if res != "ok":
             return res
     return "ok"
