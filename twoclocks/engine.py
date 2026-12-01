@@ -124,8 +124,9 @@ class FastExecutor:
         self.graph_error = None
         eager = runner_mode == "eager"
         from . import fused as fk
-        # fused elementwise kernels: default from fused.DEFAULT_ON (set only after the T4 verification)
-        self.fused = (fk.DEFAULT_ON if fused is None else bool(fused)) and fk.available(device)
+        # fused elementwise ops: default fused.DEFAULT_OPS (set only after the T4 verification)
+        ops = fk.DEFAULT_OPS if fused is None else (fk.ALL_OPS if fused is True else frozenset(fused or ()))
+        self.fused = frozenset(ops) if fk.available(device) else frozenset()
         self.gM = {}                 # partial final chunks: one graph runner per exact length (captured at warmup)
         if use_graphs and (str(device).startswith("cuda") or eager):
             try:
@@ -198,7 +199,14 @@ def build_executor(model, device, spec: str):
     if base in ("fast", "fast-eager"):
         dec = False if "nodecattn" in flags else (True if "decattn" in flags else None)
         ckv = False if "nochunkkv" in flags else (True if "chunkkv" in flags else None)
-        fz = False if "nofused" in flags else (True if "fused" in flags else None)
+        fz = None
+        for f in flags:
+            if f == "nofused":
+                fz = frozenset()
+            elif f == "fused":
+                fz = True
+            elif f.startswith("fused="):
+                fz = frozenset(f[6:].split("+"))
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
                             dec_attn=dec, chunk_kv=ckv, fused=fz, partial_graphs="nopartial" not in flags)

@@ -25,10 +25,10 @@ from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_chunk_kv, cached_d
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
 
-def get_runner(model, L: int, eager: bool = False, fused: bool = False) -> "SegmentRunner":
+def get_runner(model, L: int, eager: bool = False, fused: frozenset = frozenset()) -> "SegmentRunner":
     """Graphs hold no request state, so one capture per (model, L, fused) is reused across fresh engines.
     eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic).
-    fused=True captures the fused elementwise kernels (twoclocks/fused.py) instead of the eager ops."""
+    fused = the fused elementwise ops (twoclocks/fused.py) captured instead of the eager ones."""
     key = (id(model), L, eager, fused)
     if key not in _CACHE:
         lean = _CACHE[(id(model), "lean")] if (id(model), "lean") in _CACHE else LeanQwen2(model)
@@ -42,7 +42,7 @@ def get_graph_decoder(model) -> "SegmentRunner":
 
 
 class SegmentRunner:
-    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: bool = False):
+    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: frozenset = frozenset()):
         self.l, self.L, self.eager, self.fused = lean, L, eager, fused
         self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
         self.chunk_kv = False         # cached expanded K/V for masked chunks (set per FastExecutor)

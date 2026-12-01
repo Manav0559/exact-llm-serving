@@ -145,10 +145,10 @@ class LeanQwen2:
         self.dtype = self.embed.dtype
         self.dec_attn = False         # cached decode attention (set by FastExecutor)
         self.chunk_kv = False         # cached expanded K/V for masked prefill chunks (set by FastExecutor)
-        self.fused = False            # fused elementwise kernels (twoclocks/fused.py; set by FastExecutor)
+        self.fused = frozenset()      # fused elementwise ops in use: subset of {rms, rope, act} (set by FastExecutor)
 
-    def _rms(self, x, w, fused: bool | None = None):
-        if self.fused if fused is None else fused:
+    def _rms(self, x, w, fused: frozenset | None = None):
+        if "rms" in (self.fused if fused is None else fused):
             from . import fused as fk
             return fk.rms(x, w, self.eps)
         xf = x.to(torch.float32)
@@ -156,14 +156,14 @@ class LeanQwen2:
         xf = xf * torch.rsqrt(var + self.eps)
         return w * xf.to(x.dtype)
 
-    def _apply_rope(self, x, cos, sin, fused: bool | None = None):
-        if self.fused if fused is None else fused:
+    def _apply_rope(self, x, cos, sin, fused: frozenset | None = None):
+        if "rope" in (self.fused if fused is None else fused):
             from . import fused as fk
             return fk.rope(x, cos, sin)
         return (x * cos) + (_rotate_half(x) * sin)
 
-    def _act(self, g, u, fused: bool | None = None):
-        if self.fused if fused is None else fused:
+    def _act(self, g, u, fused: frozenset | None = None):
+        if "act" in (self.fused if fused is None else fused):
             from . import fused as fk
             return fk.silu_mul(g, u)
         return F.silu(g) * u

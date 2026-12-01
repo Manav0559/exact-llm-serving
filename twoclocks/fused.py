@@ -32,7 +32,8 @@ except Exception:              # CPU-only machines: the module imports, kernels 
     HAVE_TRITON = False
 
 BLOCK = 1024
-DEFAULT_ON = False        # flipped only after probes/fused_check.py passes on the T4 and an end-to-end A/B
+ALL_OPS = frozenset({"rms", "rope", "act"})
+DEFAULT_OPS = frozenset()   # set only after probes/fused_check.py passes on the T4 and an end-to-end A/B
 
 if HAVE_TRITON:
     @triton.jit
