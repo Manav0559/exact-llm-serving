@@ -62,8 +62,8 @@ python tools/figures.py                                   # results/ -> results/
     re-expands (GQA) and re-scales the whole K/V cache every step. The engine keeps those
     elementwise results per layer and appends one row per decode; same matmul/softmax calls, so the
     output is bit-identical (`lean.py: cached_decode_attention`, `evidence/r8_dec_attn.md`).
-  - Cached chunk K/V: masked prefill chunks keep the GQA-expanded K/V and append the chunk's rows
-    instead of repeating the whole cache (`lean.py: cached_chunk_kv`).
+  - Cached chunk K/V (`lean.py: cached_chunk_kv`, off): exact on the T4 but no measurable gain
+    (768-token prefill 171.4 -> 171.0 ms), so not enabled (`evidence/r9_chunk_kv.md`).
   - Fused elementwise kernels (`fused.py`, off until verified on the T4): RMSNorm (around the eager
     mean), RoPE and SiLU*mul with eager rounding points.
   - A warmup self-test checks bit-identity against the provided model. On a mismatch it falls back

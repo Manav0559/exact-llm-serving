@@ -132,7 +132,8 @@ class FastExecutor:
         from .lean import math_sdpa_available
         # cached decode attention: default on for CUDA (where decode SDPA runs the math backend)
         self.dec_attn = (str(device).startswith("cuda") if dec_attn is None else dec_attn) and math_sdpa_available()
-        self.chunk_kv = str(device).startswith("cuda") if chunk_kv is None else chunk_kv
+        # cached chunk K/V: exact on the T4 but no measurable gain (evidence/r9_chunk_kv.md) -> off by default
+        self.chunk_kv = False if chunk_kv is None else chunk_kv
         if not graph_decode:
             self.g1 = None
         if not graph_chunk:
