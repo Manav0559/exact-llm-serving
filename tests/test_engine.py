@@ -307,8 +307,8 @@ def test_tiered_selftest_fallback():
     os.environ["TC_EXECUTOR"] = "fast-eager"
     try:
         for broken, spec in expect.items():
-            graphs.get_runner = lambda m, L, eager=False, fused=False, b=broken: (
-                Broken(real_get(m, L, eager, fused)) if L in b else real_get(m, L, eager, fused))
+            graphs.get_runner = lambda m, L, eager=False, fused=frozenset(), b=broken, **kw: (
+                Broken(real_get(m, L, eager, fused, **kw)) if L in b else real_get(m, L, eager, fused, **kw))
             variants._SELFTEST.clear()
             check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
             e = make_variant(ctx_for(model), "optimized")

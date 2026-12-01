@@ -135,10 +135,12 @@ class FastExecutor:
         if use_graphs and (str(device).startswith("cuda") or eager):
             try:
                 from .graphs import get_runner
+                last = final_logits_mode() == "last"      # prefill runners follow the logits convention
                 self.g1 = get_runner(model, 1, eager=eager, fused=self.fused)
-                self.g128 = get_runner(model, 128, eager=eager, fused=self.fused)
+                self.g128 = get_runner(model, 128, eager=eager, fused=self.fused, last_only=last)
                 if graph_chunk and partial_graphs:
-                    self.gM = {M: get_runner(model, M, eager=eager, fused=self.fused) for M in PARTIAL_GRAPH_LENS}
+                    self.gM = {M: get_runner(model, M, eager=eager, fused=self.fused, last_only=last)
+                               for M in PARTIAL_GRAPH_LENS}
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
@@ -184,12 +186,12 @@ class FastExecutor:
             self.last_logits = self.g1.logits
             return am
         last_only = final_logits_mode() == "last"
-        if len(ids) == 128 and self.g128 is not None and not last_only:
+        if len(ids) == 128 and self.g128 is not None and self.g128.last_only == last_only:
             am = self.g128.run(ids, req.cache).clone()
             self.last_logits = self.g128.logits
             return am
         gm = self.gM.get(len(ids))
-        if gm is not None and not last_only:
+        if gm is not None and gm.last_only == last_only:
             am = gm.run(ids, req.cache).clone()
             self.last_logits = gm.logits
             return am

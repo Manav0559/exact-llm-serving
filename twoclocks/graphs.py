@@ -25,15 +25,16 @@ from .lean import LeanQwen2, _repeat_kv, _rotate_half, append_kv, cached_chunk_k
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
 
-def get_runner(model, L: int, eager: bool = False, fused: frozenset = frozenset()) -> "SegmentRunner":
+def get_runner(model, L: int, eager: bool = False, fused: frozenset = frozenset(),
+               last_only: bool = False) -> "SegmentRunner":
     """Graphs hold no request state, so one capture per (model, L, fused) is reused across fresh engines.
     eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic).
     fused = the fused elementwise ops (twoclocks/fused.py) captured instead of the eager ones."""
-    key = (id(model), L, eager, fused)
+    key = (id(model), L, eager, fused) + ((True,) if last_only else ())
     if key not in _CACHE:
         lean = _CACHE[(id(model), "lean")] if (id(model), "lean") in _CACHE else LeanQwen2(model)
         _CACHE[(id(model), "lean")] = lean
-        _CACHE[key] = SegmentRunner(lean, L, eager=eager, fused=fused)
+        _CACHE[key] = SegmentRunner(lean, L, eager=eager, fused=fused, last_only=last_only)
     return _CACHE[key]
 
 
@@ -42,8 +43,10 @@ def get_graph_decoder(model) -> "SegmentRunner":
 
 
 class SegmentRunner:
-    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: frozenset = frozenset()):
+    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: frozenset = frozenset(),
+                 last_only: bool = False):
         self.l, self.L, self.eager, self.fused = lean, L, eager, fused
+        self.last_only = last_only    # logits_to_keep=1 convention: lm_head on the last row only
         self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
         self.chunk_kv = False         # cached expanded K/V for masked chunks (set per FastExecutor)
         self.kv_buf = False           # preallocated KV append instead of torch.cat (set per FastExecutor)
@@ -96,7 +99,9 @@ class SegmentRunner:
         else:
             h = self._post(n - 1, self.h[n - 1], self.attn_in[n - 1])
             h = self.l._rms(h, self.l.norm_w, self.fused)
-            self.logits = F.linear(h, self.l.lm_head)          # all L rows, like the default call
+            if self.last_only:                                 # Transformers: norm all rows, slice, lm_head
+                h = h[:, -1:, :]
+            self.logits = F.linear(h, self.l.lm_head)          # all L rows (default call) or the last row
             self.argmax = torch.argmax(self.logits[0, -1], dim=-1)
 
     @torch.inference_mode()
