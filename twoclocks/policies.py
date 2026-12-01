@@ -246,3 +246,41 @@ class RoundSlackPolicy:
             if any(now + tc + (i + 1) * td - r.last_commit > self.margin * self.M for i, r in enumerate(decs)):
                 return
             eng.prefill_chunk(waiting[0], emit)
+
+
+class IncumbentPolicy:
+    """Reference round with deferral of "same-cohort" decoders while prefill is pending.
+
+    A decoder d is deferrable if some request still in prefill arrived no earlier than
+    d.arrived_at - hold_ms (d is not an incumbent relative to that prefill). Each step: decode every
+    non-deferrable decoder, plus every deferrable one whose wait since its last commit would otherwise
+    exceed budget x (the reference round length now: decoders x decode cost + one chunk); then one
+    chunk for the oldest prefilling request. So no stream waits much longer than under the reference
+    round, and prefill gets the time the deferred decodes would have used. Same forwards, same shapes;
+    never idles while work exists. hold_ms=None = reference round."""
+
+    name = "incumbent"
+
+    def __init__(self, hold_ms: float | None = 0.0, budget: float = 1.0, decode_ms: float = 20.0,
+                 chunk_ms: float = 28.0):
+        self.hold, self.budget, self.td, self.tc = hold_ms, budget, decode_ms, chunk_ms
+
+    def pick_admit(self, queue, eng):
+        return queue[0]
+
+    def run_step(self, eng, emit):
+        td = max(self.td, eng.counters.get("ema_decode_ms", 0.0))
+        tc = max(self.tc, eng.counters.get("ema_chunk_ms", 0.0))
+        pref = [r for r in eng.active if r.prefilling]
+        decs = [r for r in eng.active if r.decoding and r.out]
+        round_ms = len(decs) * td + (tc if pref else 0.0)
+        now = eng.clock()
+        for i, r in enumerate(decs):
+            deferrable = self.hold is not None and any(p.arrived_at >= r.arrived_at - self.hold for p in pref)
+            # projected commit time if deferred one more step: wait for remaining decodes + chunk + this one
+            if deferrable and (now + tc + td * (i + 1) - (r.last_commit or now)) < self.budget * round_ms:
+                continue
+            eng.decode(r, emit)
+            now = eng.clock()
+        if pref:
+            eng.prefill_chunk(pref[0], emit)

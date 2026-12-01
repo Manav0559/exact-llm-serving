@@ -54,6 +54,10 @@ def policy_factory(name):
     if name.startswith("roundslack"):
         kw = {k: float(v) for k, v in (part.split("=") for part in filter(None, name.partition(":")[2].split(",")))}
         return lambda: policies.RoundSlackPolicy(decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms, **kw)
+    if name.startswith("incumbent"):
+        kw = {k: float(v) for k, v in (part.split("=") for part in filter(None, name.partition(":")[2].split(",")))}
+        hold = kw.pop("hold", 0.0)
+        return lambda: policies.IncumbentPolicy(hold_ms=hold, decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms, **kw)
     raise ValueError(name)
 
 

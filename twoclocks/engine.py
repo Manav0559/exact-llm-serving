@@ -30,6 +30,7 @@ class Req:
     admitted_at: float = 0.0
     last_commit: float | None = None
     leader: "Req | None" = None   # follower mode: an earlier request with the identical prompt
+    arrived_at: float = 0.0       # engine clock when the request was handed to step()
 
     @property
     def prefilling(self):
@@ -292,7 +293,8 @@ class Engine:
     def step(self, arrivals: list[dict], emit: Emit) -> None:
         self.step_commits = {}
         for a in arrivals:
-            self.queue.append(Req(a["request_id"], list(a["prompt_ids"]), int(a["output_tokens"]), self.n_seen))
+            self.queue.append(Req(a["request_id"], list(a["prompt_ids"]), int(a["output_tokens"]), self.n_seen,
+                                  arrived_at=self.clock()))
             self.n_seen += 1
         self._admit()
         # full-prompt prefix hits commit their first token immediately

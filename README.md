@@ -82,7 +82,7 @@ regenerating `results/practice.json` from that commit.
 ## Evaluated and not adopted
 
 Evidence in `evidence/` and `tools/diag_traces.py`:
-- Prefill-priority schedulers (deadline, round-plus, SlackMax, RoundSlack): each trades Pressure
+- Prefill-priority schedulers (deadline, round-plus, SlackMax, RoundSlack, Incumbent): each trades Pressure
   gaps for Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every
   steady stream's round gets longer.
 - Decode and prefill chunk on two CUDA streams: bit-identical, but only 3-5 ms saved per round.
