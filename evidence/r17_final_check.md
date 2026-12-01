@@ -24,3 +24,9 @@ counters: {"executor": "fast", "fast_selftest": "ok", "final_logits": "all", "fo
 ```
 
 Selftest ok on the T4 (now covering partial-chunk graph runners); no first-hit cost (worst 7.8 ms); live check exact; decode 17.5 ms, chunk 25.7 ms (calibration). Follow-up: partial graphs restored to M=2..63 (verified exact in r13) because first chunks of 37-99 tokens took ~36 ms on the lean path.
+
+## tc-r18-check (code 36ba9d6, partial graphs M=2..63)
+```
+FH {"tag": "first_hit", "executor_env": "", "executor": "fast", "selftest": "ok", "exact": true, "worst_excess_ms": 5.6, "worst": {"rid": "r13", "L": 3, "final_chunk": 3, "ttft1": 23.4, "ttft2": 17.8}}
+```
+Selftest ok, exact, no first-hit cost (worst 5.6 ms); 37-token prompt TTFT 23 ms (36 ms on the lean path in r17).
