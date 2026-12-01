@@ -4,8 +4,11 @@ An inference engine for Qwen2.5-1.5B (FP16) that serves requests arriving over t
 - It cuts time to first token and the pauses between streamed tokens.
 - It keeps every output token identical to a single-request greedy reference.
 
-Status: engine design frozen (30 Nov). Verified on a Colab T4: bit-identical output on every public
-request and on 10 generated traces spanning the official input bounds.
+Status (2 Dec): final engine = scheduler/prefix design frozen on 30 Nov + exact forward-path speed-ups
+added and verified on 1-2 Dec (cached decode attention, fused elementwise kernels, per-length graphs for
+short final chunks, in-place KV append). Bit-identical output on every public request and on 40+
+generated traces spanning the official input bounds. Development measurements were taken on Kaggle T4s
+(`evidence/`, development only); official practice numbers come from a Colab T4 run of the command below.
 
 ## Layout
 
@@ -38,7 +41,7 @@ python kit/benchmark/setup_t4.py && python tools/practice.py
 Other tools:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 14 tests
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 15 tests
 python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
 python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
 python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
@@ -50,32 +53,40 @@ python probes/profile_forward.py                          # T4: kernel time vs G
 python probes/dec_attn_check.py                           # T4: cached decode attention, bitwise + timing
 python probes/chunk_kv_check.py                           # T4: cached chunk K/V, bitwise + timing
 python probes/fused_check.py                              # T4: fused kernels, exhaustive bitwise + timing
+python probes/kvbuf_check.py                              # T4: in-place KV append, bitwise + timing
+python probes/partial_verify.py                           # T4: per-length partial-chunk graphs, bitwise + oracle
+python probes/first_hit.py                                # T4: no first-time cost inside a timed replay
 python tools/figures.py                                   # results/ -> results/figures/ (charts, metric and counter tables; needs matplotlib)
 ```
 
 ## Variants
 
 - `optimized`: reference round order + fast executor + exact prefix reuse.
-  - Fast executor: lean op-for-op forward; CUDA-graph segments for decode and full 128-token chunks;
-    no logits for non-final chunks.
+  - Fast executor: lean op-for-op forward; CUDA-graph segments for decode, full 128-token chunks and
+    partial final chunks of 2-63 tokens (one graph per exact length, captured at warmup); no logits
+    for non-final chunks.
   - Cached decode attention: decode SDPA runs PyTorch's math backend on sm_75, which re-upcasts,
     re-expands (GQA) and re-scales the whole K/V cache every step. The engine keeps those
     elementwise results per layer and appends one row per decode; same matmul/softmax calls, so the
-    output is bit-identical (`lean.py: cached_decode_attention`, `evidence/r8_dec_attn.md`).
-  - Cached chunk K/V (`lean.py: cached_chunk_kv`, off): exact on the T4 but no measurable gain
-    (768-token prefill 171.4 -> 171.0 ms), so not enabled (`evidence/r9_chunk_kv.md`).
-  - Fused elementwise kernels (`fused.py`, off until verified on the T4): RMSNorm (around the eager
-    mean), RoPE and SiLU*mul with eager rounding points.
-  - A warmup self-test checks bit-identity against the provided model. On a mismatch it falls back
-    one tier at a time: chunk graph off, then decode graph off, then lean forward only, then the
-    Transformers forward. Scheduler order and prefix reuse stay on in every tier. Counters
-    `executor` and `fast_selftest` record the tier used and why.
+    output is bit-identical (`lean.py: cached_decode_attention`; `evidence/r8_dec_attn.md`,
+    `evidence/r8_ab_end_to_end.md`).
+  - Fused elementwise kernels (`fused.py`, Triton): RMSNorm (around the eager mean), RoPE and
+    SiLU*mul, rounding at the same points as eager, IEEE division, libdevice exp/rsqrt, no FMA
+    contraction (`evidence/r10_r11_fused_partial.md`, `evidence/r14_fused_ab.md`).
+  - In-place KV append (`lean.py: append_kv`): each layer appends into a private buffer instead of
+    `torch.cat` over the whole cache; ownership checks keep prefix snapshots safe (`evidence/r15_kvbuf.md`).
+  - A warmup self-test checks bit-identity against the provided model (six synthetic prompts covering
+    full/partial/first chunks, graph and lean paths, 70 decodes, a prefix-restored cache). On a
+    mismatch it falls back one tier at a time: fused kernels off, then chunk graphs, decode graph,
+    cached attention + KV buffer, then the Transformers forward. Scheduler order and prefix reuse stay
+    on in every tier. Counters `executor` and `fast_selftest` record the tier used and why.
 - State across replays: every `make_engine` call starts with an empty queue, empty KV caches and an
   empty prefix store. The per-process CUDA-graph runners keep only weights views and static
   input/output buffers. Those buffers still hold the previous forward's activations, but every
   forward overwrites them before reading, so nothing prompt-derived carries across trials.
 - `ablation`: the same engine with the Transformers forward (`TC_ABLATE=executor`; `prefix` and
-  `scheduler` are also available).
+  `scheduler` are also available). Single-mechanism comparisons on the fast path use executor
+  flags, e.g. `TC_EXECUTOR=fast/nofused` or `fast/nodecattn` (see `engine.build_executor`).
 
 ## Switches (environment variables)
 
@@ -90,6 +101,7 @@ regenerating `results/practice.json` from that commit.
 | `TC_FOLLOW` | `0` | `1` = follower mode: a request whose prompt equals an earlier one in the same replay re-emits that request's committed tokens (the identical computation), then continues from its KV. Off by default. |
 | `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus`. |
 | `TC_ABLATE` | `executor` | Which mechanism the `ablation` variant replaces: `executor`, `prefix`, `scheduler`. |
+| `TC_EXECUTOR` | `fast` | Executor spec with optional flags: `/nofused`, `/fused=rms+act`, `/nodecattn`, `/nokvbuf`, `/nopartial`, `/nochunkgraph`, `/nodecodegraph`, `/chunkkv` (experiments only). |
 
 ## Evaluated and not adopted
 
@@ -98,6 +110,8 @@ Evidence in `evidence/` and `tools/diag_traces.py`:
   gaps for Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every
   steady stream's round gets longer.
 - Decode and prefill chunk on two CUDA streams: bit-identical, but only 3-5 ms saved per round.
+- Cached expanded K/V for masked chunks: bit-identical, no measurable gain (`evidence/r9_chunk_kv.md`).
+- Host-overhead work: only 4-5% of a replay is host time between forwards (`tools/host_gaps.py`).
 - Batched decode and speculative verification: a multi-row forward changes fp16 rounding, so it can
   flip a greedy token relative to the one-row oracle.
 

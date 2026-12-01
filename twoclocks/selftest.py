@@ -67,10 +67,12 @@ def fast_selftest(model, device, make_executor) -> str:
     vocab = min(int(model.config.vocab_size), 150_000)
     ex = make_executor()
     from .lean import DEC_ATTN_GROW
-    # p300: non-final full chunks, partial final chunk 44 (lean path), 70 decodes (cached-attention growth)
+    # p300: non-final full chunks, partial final chunk 44 (per-length graph), 70 decodes (cached-attention growth)
     # p256: full final chunk (128-graph); p145: partial final chunk 17 after past (per-length graph);
     # p20: a first chunk of 20 tokens (per-length graph, no past)
-    for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4), (145, "p145", 4), (20, "p20", 4)):
+    # p228: final chunk of 100 after past (lean path); p90: first chunk of 90 (lean path)
+    for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4), (145, "p145", 4), (20, "p20", 4),
+                       (228, "p228", 4), (90, "p90", 4)):
         res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag, nd)
         if res != "ok":
             return res

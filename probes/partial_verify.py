@@ -65,7 +65,7 @@ def main():
             res["kv_diff"] += int(not all(torch.equal(x.keys, y.keys) and torch.equal(x.values, y.values)
                                           for x, y in zip(ra.cache.layers, rb.cache.layers)))
             res["cases"] += 1
-            if M % 10 == 3:
+            if True:                                  # oracle check for every M
                 toks = [int(tb.item())]
                 for _ in range(7):
                     toks.append(int(b.run(rb, [toks[-1]]).item()))
