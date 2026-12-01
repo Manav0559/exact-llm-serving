@@ -57,7 +57,15 @@ def main():
               for w in a.workloads for r in inputs[w]}
     print(f"oracle computed in {time.time() - t:.1f}s", flush=True)
 
-    raw = dict(environment=dict(gpu=torch.cuda.get_device_name(0), torch=torch.__version__,
+    import os
+    import platform
+    cpu = platform.processor() or ""
+    try:
+        cpu = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
+    except Exception:
+        pass
+    raw = dict(environment=dict(gpu=torch.cuda.get_device_name(0), cpu=cpu, cpu_count=os.cpu_count(),
+                                torch=torch.__version__,
                                 transformers=transformers.__version__, target_revision=TARGET_REVISION),
                workloads={})
     summary, traces = {}, {}

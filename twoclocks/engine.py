@@ -119,8 +119,8 @@ class FastExecutor:
         self.graph_error = None
         eager = runner_mode == "eager"
         from . import fused as fk
-        # fused elementwise kernels: default off until verified on the T4 (probes/fused_check.py)
-        self.fused = bool(fused) and fk.available(device)
+        # fused elementwise kernels: default from fused.DEFAULT_ON (set only after the T4 verification)
+        self.fused = (fk.DEFAULT_ON if fused is None else bool(fused)) and fk.available(device)
         if use_graphs and (str(device).startswith("cuda") or eager):
             try:
                 from .graphs import get_runner
@@ -183,7 +183,7 @@ def build_executor(model, device, spec: str):
     if base in ("fast", "fast-eager"):
         dec = False if "nodecattn" in flags else (True if "decattn" in flags else None)
         ckv = False if "nochunkkv" in flags else (True if "chunkkv" in flags else None)
-        fz = "fused" in flags and "nofused" not in flags
+        fz = False if "nofused" in flags else (True if "fused" in flags else None)
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
                             dec_attn=dec, chunk_kv=ckv, fused=fz)
