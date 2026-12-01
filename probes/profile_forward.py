@@ -11,7 +11,7 @@
 Pre-registered decision rule: if GPU idle plus non-GEMM, non-attention kernel time is under ~10% of
 both the chunk and the decode, the forwards are at their exact floor and latency engineering stops.
 
-  python probes/profile_forward.py         # prints PROF lines (JSON); trace files in /content/prof
+  python probes/profile_forward.py         # prints PROF lines (JSON); trace files in results/prof
 """
 import json
 import os
@@ -31,7 +31,7 @@ from twoclocks import driver  # noqa: E402
 from twoclocks.engine import FastExecutor, Req  # noqa: E402
 from twoclocks.model import chunk_spans, load_target, new_cache  # noqa: E402
 
-OUT = Path(os.environ.get("TC_OUT", "/content/prof"))
+OUT = Path(os.environ.get("TC_OUT", "results/prof"))
 GEMM = re.compile(r"gemm|gemv|xmma|cutlass|hgemm|sgemm|s884|s1688|h884|h1688", re.I)
 ATTN = re.compile(r"fmha|attention|attn|softmax|efficient", re.I)
 
