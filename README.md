@@ -16,6 +16,7 @@ request and on 10 generated traces spanning the official input bounds.
 | `twoclocks/policies.py` | Alternative schedulers evaluated (deadline-feasible, round-plus); `optimized` keeps the reference round order, which scored best on stress traces |
 | `twoclocks/lean.py` | Lean forward: same tensor ops as Transformers, bit-identical, less Python overhead |
 | `twoclocks/graphs.py` | Decode with CUDA-graph segments; attention stays eager |
+| `twoclocks/fused.py` | Triton kernels reproducing eager fp16 elementwise results (off by default) |
 | `twoclocks/driver.py` | Practice replay driver + metrics |
 | `twoclocks/sim.py`, `tools/sim_policies.py` | Virtual-time simulator for scheduling policies |
 | `tools/practice.py` | Runs baseline / optimized / ablation and writes `results/practice.json` |
@@ -37,7 +38,7 @@ python kit/benchmark/setup_t4.py && python tools/practice.py
 Other tools:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 11 tests
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 14 tests
 python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
 python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
 python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
@@ -46,6 +47,9 @@ python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU:
 python tools/live_check.py                                # T4: fresh optimized run on a small trace, oracle check,
                                                           #     per-request timestamps + counters (--trace FILE, --baseline)
 python probes/profile_forward.py                          # T4: kernel time vs GPU idle per chunk / decode / replay
+python probes/dec_attn_check.py                           # T4: cached decode attention, bitwise + timing
+python probes/chunk_kv_check.py                           # T4: cached chunk K/V, bitwise + timing
+python probes/fused_check.py                              # T4: fused kernels, exhaustive bitwise + timing
 python tools/figures.py                                   # results/ -> results/figures/ (charts, metric and counter tables; needs matplotlib)
 ```
 
@@ -54,6 +58,14 @@ python tools/figures.py                                   # results/ -> results/
 - `optimized`: reference round order + fast executor + exact prefix reuse.
   - Fast executor: lean op-for-op forward; CUDA-graph segments for decode and full 128-token chunks;
     no logits for non-final chunks.
+  - Cached decode attention: decode SDPA runs PyTorch's math backend on sm_75, which re-upcasts,
+    re-expands (GQA) and re-scales the whole K/V cache every step. The engine keeps those
+    elementwise results per layer and appends one row per decode; same matmul/softmax calls, so the
+    output is bit-identical (`lean.py: cached_decode_attention`, `evidence/r8_dec_attn.md`).
+  - Cached chunk K/V: masked prefill chunks keep the GQA-expanded K/V and append the chunk's rows
+    instead of repeating the whole cache (`lean.py: cached_chunk_kv`).
+  - Fused elementwise kernels (`fused.py`, off until verified on the T4): RMSNorm (around the eager
+    mean), RoPE and SiLU*mul with eager rounding points.
   - A warmup self-test checks bit-identity against the provided model. On a mismatch it falls back
     one tier at a time: chunk graph off, then decode graph off, then lean forward only, then the
     Transformers forward. Scheduler order and prefix reuse stay on in every tier. Counters
