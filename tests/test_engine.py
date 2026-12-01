@@ -279,6 +279,51 @@ def test_follower_mode_exact():
         os.environ.pop("TC_FOLLOW", None)
 
 
+def test_tiered_selftest_fallback():
+    """If one CUDA-graph runner fails the warmup bit-identity self-test, only that runner is turned off:
+    the engine keeps the other fast paths, the scheduler and prefix reuse, and stays exact. Broken runners
+    are simulated on CPU by wrapping the eager segment runners so they return wrong logits and tokens."""
+    import os
+    from twoclocks import graphs, variants
+    from twoclocks.variants import make_variant
+
+    class Broken:
+        def __init__(self, real):
+            self.real = real
+
+        def run(self, ids, cache, need_logits=True):
+            am = self.real.run(ids, cache, need_logits=need_logits)
+            if am is None:
+                return None
+            self.logits = self.real.logits + 1
+            return (am + 1) % 512
+
+    real_get = graphs.get_runner
+    model = tiny_model(71)
+    rng = random.Random(72)
+    reqs = envelope_trace(rng, False)
+    expect = {(128,): "fast-eager/nochunkgraph", (1,): "fast-eager/nodecodegraph",
+              (1, 128): "fast-eager/nochunkgraph/nodecodegraph"}
+    os.environ["TC_EXECUTOR"] = "fast-eager"
+    try:
+        for broken, spec in expect.items():
+            graphs.get_runner = lambda m, L, eager=False, b=broken: (Broken(real_get(m, L, eager)) if L in b
+                                                                      else real_get(m, L, eager))
+            variants._SELFTEST.clear()
+            check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
+            e = make_variant(ctx_for(model), "optimized")
+            assert e.counters["executor"] == spec, (broken, e.counters)
+            assert e.counters["fast_selftest"].endswith("using " + spec), e.counters
+            assert (e.exec.g1 is None) == (1 in broken) and (e.exec.g128 is None) == (128 in broken)
+            assert e.store is not None and type(e.policy).__name__ == "BaselinePolicy"
+    finally:
+        graphs.get_runner = real_get
+        variants._SELFTEST.clear()
+        os.environ.pop("TC_EXECUTOR", None)
+    e = make_variant(ctx_for(model), "optimized")
+    assert e.counters["fast_selftest"] == "ok" and e.counters["executor"] == "fast", e.counters
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

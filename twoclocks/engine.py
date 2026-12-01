@@ -102,9 +102,11 @@ class FastExecutor:
     (twoclocks/graphs.py); a partial last chunk runs lean eager. Bit-identity with the
     Transformers path is checked on the T4 by probes/lean_check.py."""
 
-    def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None):
+    def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
+                 graph_decode: bool = True, graph_chunk: bool = True):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
-        CUDA graphs (CPU tests of the runner logic)."""
+        CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
+        runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
         from .graphs import _CACHE
         from .lean import LeanQwen2
         key = (id(model), "lean")
@@ -122,6 +124,10 @@ class FastExecutor:
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
+        if not graph_decode:
+            self.g1 = None
+        if not graph_chunk:
+            self.g128 = None
         self.forwards = 0
 
     @torch.inference_mode()
@@ -152,6 +158,16 @@ class FastExecutor:
         return torch.argmax(logits[0, -1], dim=-1)
 
 
+def build_executor(model, device, spec: str):
+    """spec = "solo" | "fast" | "fast-eager", optionally followed by "/nochunkgraph" and/or
+    "/nodecodegraph" (one runner off; set by the tiered self-test in variants.checked_executor)."""
+    base, *flags = spec.split("/")
+    if base in ("fast", "fast-eager"):
+        return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
+                            graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags)
+    return SoloExecutor(model, device)
+
+
 class Engine:
     """Holds queue + active set; each step asks the policy for actions and executes them."""
 
@@ -159,12 +175,7 @@ class Engine:
                  cache_factory=None, executor: str = "solo", follow: bool = False):
         self.model, self.device, self.max_active = model, device, max_active
         self.cache_factory = cache_factory or (lambda: new_cache(model))
-        if executor == "fast":
-            self.exec = FastExecutor(model, device)
-        elif executor == "fast-eager":
-            self.exec = FastExecutor(model, device, runner_mode="eager")
-        else:
-            self.exec = SoloExecutor(model, device)
+        self.exec = build_executor(model, device, executor)
         self.policy = policy
         self.store = PrefixStore() if prefix_cache else None
         self.queue: list[Req] = []

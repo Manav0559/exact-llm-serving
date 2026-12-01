@@ -23,26 +23,39 @@ def _is_qwen(model) -> bool:
 
 
 _COSTS: dict[int, tuple[float, float]] = {}
-_SELFTEST: dict[tuple, str] = {}
+_SELFTEST: dict[tuple, tuple[str, str]] = {}
+
+
+# Fallback order if the warmup self-test finds a mismatch: drop the chunk graph, then the decode graph,
+# then both (lean forward only), then the Transformers forward. Scheduler and prefix reuse stay on.
+FALLBACK_TIERS = ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
 
 
 def checked_executor(model, device, executor: str) -> tuple[str, str]:
-    """Run the bit-identity self-test once per process for fast executors; fall back to the
-    Transformers path ("solo") on any mismatch or error. Returns (executor_to_use, selftest_result)."""
+    """Run the bit-identity self-test once per process for fast executors, tier by tier
+    (FALLBACK_TIERS); use the first tier that passes, or the Transformers path ("solo") if none does.
+    Returns (executor_spec_to_use, selftest_result); the result is "ok" when the full fast path passed,
+    otherwise it lists each failed tier and the tier in use."""
     if not executor.startswith("fast"):
         return executor, "n/a"
     from .model import final_logits_mode
     key = (id(model), executor, final_logits_mode())
     if key not in _SELFTEST:
-        from .engine import FastExecutor
+        from .engine import build_executor
         from .selftest import fast_selftest
-        mode = "eager" if executor == "fast-eager" else None
-        try:
-            _SELFTEST[key] = fast_selftest(model, device, lambda: FastExecutor(model, device, runner_mode=mode))
-        except Exception as ex:            # any failure disables the fast path for this process
-            _SELFTEST[key] = f"fail:error:{type(ex).__name__}"
-    res = _SELFTEST[key]
-    return (executor if res == "ok" else "solo"), res
+        fails, chosen = [], "solo"
+        for tier in FALLBACK_TIERS:
+            spec = executor + tier
+            try:
+                res = fast_selftest(model, device, lambda: build_executor(model, device, spec))
+            except Exception as ex:        # an error disables this tier only
+                res = f"fail:error:{type(ex).__name__}"
+            if res == "ok":
+                chosen = spec
+                break
+            fails.append(f"{spec}={res}")
+        _SELFTEST[key] = (chosen, "ok" if not fails else "; ".join(fails + [f"using {chosen}"]))
+    return _SELFTEST[key]
 
 
 def calibrate(model, device, executor: str) -> tuple[float, float]:
@@ -110,6 +123,7 @@ def make_variant(context, variant: str):
                  executor=executor, follow=follow)
     from .model import final_logits_mode
     eng.counters["fast_selftest"] = selftest
+    eng.counters["executor"] = executor
     eng.counters["final_logits"] = final_logits_mode()
     eng.counters["calib_decode_ms"], eng.counters["calib_chunk_ms"] = round(td, 2), round(tc, 2)
     return eng

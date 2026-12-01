@@ -37,12 +37,15 @@ python kit/benchmark/setup_t4.py && python tools/practice.py
 Other tools:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 10 tests
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 11 tests
 python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
 python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
 python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
 python probes/final_logits_check.py                       # T4: all-rows vs last-row logits convention
 python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU: virtual-time diagnosis
+python tools/live_check.py                                # T4: fresh optimized run on a small trace, oracle check,
+                                                          #     per-request timestamps + counters (--trace FILE, --baseline)
+python probes/profile_forward.py                          # T4: kernel time vs GPU idle per chunk / decode / replay
 ```
 
 ## Variants
@@ -50,8 +53,10 @@ python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU:
 - `optimized`: reference round order + fast executor + exact prefix reuse.
   - Fast executor: lean op-for-op forward; CUDA-graph segments for decode and full 128-token chunks;
     no logits for non-final chunks.
-  - A warmup self-test checks bit-identity against the provided model and falls back to the
-    Transformers forward if anything differs.
+  - A warmup self-test checks bit-identity against the provided model. On a mismatch it falls back
+    one tier at a time: chunk graph off, then decode graph off, then lean forward only, then the
+    Transformers forward. Scheduler order and prefix reuse stay on in every tier. Counters
+    `executor` and `fast_selftest` record the tier used and why.
 - State across replays: every `make_engine` call starts with an empty queue, empty KV caches and an
   empty prefix store. The per-process CUDA-graph runners keep only weights views and static
   input/output buffers. Those buffers still hold the previous forward's activations, but every
