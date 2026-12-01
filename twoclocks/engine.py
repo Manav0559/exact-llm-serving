@@ -97,6 +97,11 @@ class SoloExecutor:
         return torch.argmax(out.logits[0, -1], dim=-1)   # first max = lowest id
 
 
+# Partial final-chunk lengths that get their own graph runner (T4 sweep, evidence/r11_partial_chunks.md:
+# 7-12 ms saved for a first chunk of <= 64 tokens, 1-6 ms after earlier chunks; little gain beyond ~64).
+PARTIAL_GRAPH_LENS = tuple(range(2, 64))
+
+
 class FastExecutor:
     """Same forwards as SoloExecutor, issued through the lean op-for-op mirror (twoclocks/lean.py).
     On CUDA, decode steps and full 128-token prefill chunks replay CUDA-graph segments
@@ -105,7 +110,7 @@ class FastExecutor:
 
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
                  graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None,
-                 chunk_kv: bool | None = None, fused: bool | None = None):
+                 chunk_kv: bool | None = None, fused: bool | None = None, partial_graphs: bool = True):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
         runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
@@ -121,14 +126,18 @@ class FastExecutor:
         from . import fused as fk
         # fused elementwise kernels: default from fused.DEFAULT_ON (set only after the T4 verification)
         self.fused = (fk.DEFAULT_ON if fused is None else bool(fused)) and fk.available(device)
+        self.gM = {}                 # partial final chunks: one graph runner per exact length (captured at warmup)
         if use_graphs and (str(device).startswith("cuda") or eager):
             try:
                 from .graphs import get_runner
                 self.g1 = get_runner(model, 1, eager=eager, fused=self.fused)
                 self.g128 = get_runner(model, 128, eager=eager, fused=self.fused)
+                if graph_chunk and partial_graphs:
+                    self.gM = {M: get_runner(model, M, eager=eager, fused=self.fused) for M in PARTIAL_GRAPH_LENS}
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
+                self.gM = {}
         from .lean import math_sdpa_available
         # cached decode attention: default on for CUDA (where decode SDPA runs the math backend)
         self.dec_attn = (str(device).startswith("cuda") if dec_attn is None else dec_attn) and math_sdpa_available()
@@ -138,6 +147,7 @@ class FastExecutor:
             self.g1 = None
         if not graph_chunk:
             self.g128 = None
+            self.gM = {}
         self.forwards = 0
 
     @torch.inference_mode()
@@ -169,6 +179,11 @@ class FastExecutor:
             am = self.g128.run(ids, req.cache).clone()
             self.last_logits = self.g128.logits
             return am
+        gm = self.gM.get(len(ids))
+        if gm is not None and not last_only:
+            am = gm.run(ids, req.cache).clone()
+            self.last_logits = gm.logits
+            return am
         x = torch.tensor([ids], dtype=torch.long, device=self.device)
         logits = self.lean.forward(x, req.cache, all_logits=not last_only)
         self.last_logits = logits
@@ -186,7 +201,7 @@ def build_executor(model, device, spec: str):
         fz = False if "nofused" in flags else (True if "fused" in flags else None)
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
-                            dec_attn=dec, chunk_kv=ckv, fused=fz)
+                            dec_attn=dec, chunk_kv=ckv, fused=fz, partial_graphs="nopartial" not in flags)
     return SoloExecutor(model, device)
 
 
