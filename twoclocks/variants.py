@@ -124,6 +124,9 @@ def make_variant(context, variant: str):
     from .model import final_logits_mode
     eng.counters["fast_selftest"] = selftest
     eng.counters["executor"] = executor
+    if getattr(eng.exec, "graph_error", None):          # graph capture failed: lean path actually ran
+        eng.counters["executor"] = executor + " (graph capture failed: lean)"
+        eng.counters["graph_error"] = eng.exec.graph_error[:200]
     eng.counters["final_logits"] = final_logits_mode()
     eng.counters["calib_decode_ms"], eng.counters["calib_chunk_ms"] = round(td, 2), round(tc, 2)
     return eng
