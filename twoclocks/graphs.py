@@ -25,14 +25,15 @@ from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_chunk_kv, cached_d
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
 
-def get_runner(model, L: int, eager: bool = False) -> "SegmentRunner":
-    """Graphs hold no request state, so one capture per (model, L) is reused across fresh engines.
-    eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic)."""
-    key = (id(model), L, eager)
+def get_runner(model, L: int, eager: bool = False, fused: bool = False) -> "SegmentRunner":
+    """Graphs hold no request state, so one capture per (model, L, fused) is reused across fresh engines.
+    eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic).
+    fused=True captures the fused elementwise kernels (twoclocks/fused.py) instead of the eager ops."""
+    key = (id(model), L, eager, fused)
     if key not in _CACHE:
         lean = _CACHE[(id(model), "lean")] if (id(model), "lean") in _CACHE else LeanQwen2(model)
         _CACHE[(id(model), "lean")] = lean
-        _CACHE[key] = SegmentRunner(lean, L, eager=eager)
+        _CACHE[key] = SegmentRunner(lean, L, eager=eager, fused=fused)
     return _CACHE[key]
 
 
@@ -41,8 +42,8 @@ def get_graph_decoder(model) -> "SegmentRunner":
 
 
 class SegmentRunner:
-    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False):
-        self.l, self.L, self.eager = lean, L, eager
+    def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: bool = False):
+        self.l, self.L, self.eager, self.fused = lean, L, eager, fused
         self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
         self.chunk_kv = False         # cached expanded K/V for masked chunks (set per FastExecutor)
         dev = lean.embed.device
@@ -64,20 +65,20 @@ class SegmentRunner:
 
     def _pre(self, i, h):
         lw = self.l.layers[i]
-        x = self.l._rms(h, lw[0])
+        x = self.l._rms(h, lw[0], self.fused)
         shape = (1, self.L, -1, self.l.hd)
         q = F.linear(x, lw[1], lw[2]).view(shape).transpose(1, 2)
         k = F.linear(x, lw[3], lw[4]).view(shape).transpose(1, 2)
         v = F.linear(x, lw[5], lw[6]).view(shape).transpose(1, 2)
-        q = (q * self.cos) + (_rotate_half(q) * self.sin)
-        k = (k * self.cos) + (_rotate_half(k) * self.sin)
+        q = self.l._apply_rope(q, self.cos, self.sin, self.fused)
+        k = self.l._apply_rope(k, self.cos, self.sin, self.fused)
         return q, k, v
 
     def _post(self, i, h_res, o):
         lw = self.l.layers[i]
         h = h_res + F.linear(o, lw[7])
-        x = self.l._rms(h, lw[8])
-        return h + F.linear(F.silu(F.linear(x, lw[9])) * F.linear(x, lw[10]), lw[11])
+        x = self.l._rms(h, lw[8], self.fused)
+        return h + F.linear(self.l._act(F.linear(x, lw[9]), F.linear(x, lw[10]), self.fused), lw[11])
 
     def _seg(self, i):
         n = self.n
@@ -93,7 +94,7 @@ class SegmentRunner:
             self.q[i], self.k[i], self.v[i] = self._pre(i, h)
         else:
             h = self._post(n - 1, self.h[n - 1], self.attn_in[n - 1])
-            h = self.l._rms(h, self.l.norm_w)
+            h = self.l._rms(h, self.l.norm_w, self.fused)
             self.logits = F.linear(h, self.l.lm_head)          # all L rows, like the default call
             self.argmax = torch.argmax(self.logits[0, -1], dim=-1)
 

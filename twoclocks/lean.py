@@ -145,12 +145,28 @@ class LeanQwen2:
         self.dtype = self.embed.dtype
         self.dec_attn = False         # cached decode attention (set by FastExecutor)
         self.chunk_kv = False         # cached expanded K/V for masked prefill chunks (set by FastExecutor)
+        self.fused = False            # fused elementwise kernels (twoclocks/fused.py; set by FastExecutor)
 
-    def _rms(self, x, w):
+    def _rms(self, x, w, fused: bool | None = None):
+        if self.fused if fused is None else fused:
+            from . import fused as fk
+            return fk.rms(x, w, self.eps)
         xf = x.to(torch.float32)
         var = xf.pow(2).mean(-1, keepdim=True)
         xf = xf * torch.rsqrt(var + self.eps)
         return w * xf.to(x.dtype)
+
+    def _apply_rope(self, x, cos, sin, fused: bool | None = None):
+        if self.fused if fused is None else fused:
+            from . import fused as fk
+            return fk.rope(x, cos, sin)
+        return (x * cos) + (_rotate_half(x) * sin)
+
+    def _act(self, g, u, fused: bool | None = None):
+        if self.fused if fused is None else fused:
+            from . import fused as fk
+            return fk.silu_mul(g, u)
+        return F.silu(g) * u
 
     def _rope(self, pos):
         inv = self.inv_freq[None, :, None].float().expand(pos.shape[0], -1, 1).to(pos.device)
@@ -187,8 +203,8 @@ class LeanQwen2:
             q = F.linear(x, wq, bq).view(shape).transpose(1, 2)
             k = F.linear(x, wk, bk).view(shape).transpose(1, 2)
             v = F.linear(x, wv, bv).view(shape).transpose(1, 2)
-            q = (q * cos) + (_rotate_half(q) * sin)
-            k = (k * cos) + (_rotate_half(k) * sin)
+            q = self._apply_rope(q, cos, sin)
+            k = self._apply_rope(k, cos, sin)
             k, v = cache.update(k, v, li)
             if not need_logits and li == len(self.layers) - 1:
                 return None
@@ -207,7 +223,7 @@ class LeanQwen2:
             h = res + F.linear(o, wo)
             res = h
             x = self._rms(h, ln2)
-            h = res + F.linear(F.silu(F.linear(x, wg)) * F.linear(x, wu), wd)
+            h = res + F.linear(self._act(F.linear(x, wg), F.linear(x, wu)), wd)
         h = self._rms(h, self.norm_w)
         if not all_logits:
             h = h[:, -1:, :]

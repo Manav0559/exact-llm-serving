@@ -105,7 +105,7 @@ class FastExecutor:
 
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
                  graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None,
-                 chunk_kv: bool | None = None):
+                 chunk_kv: bool | None = None, fused: bool | None = None):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
         runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
@@ -118,11 +118,14 @@ class FastExecutor:
         self.g1 = self.g128 = None
         self.graph_error = None
         eager = runner_mode == "eager"
+        from . import fused as fk
+        # fused elementwise kernels: default off until verified on the T4 (probes/fused_check.py)
+        self.fused = bool(fused) and fk.available(device)
         if use_graphs and (str(device).startswith("cuda") or eager):
             try:
                 from .graphs import get_runner
-                self.g1 = get_runner(model, 1, eager=eager)
-                self.g128 = get_runner(model, 128, eager=eager)
+                self.g1 = get_runner(model, 1, eager=eager, fused=self.fused)
+                self.g128 = get_runner(model, 128, eager=eager, fused=self.fused)
             except Exception as ex:          # fall back to the lean eager path
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
@@ -143,6 +146,7 @@ class FastExecutor:
         self.forwards += 1
         self.lean.dec_attn = self.dec_attn          # runners/lean are shared per process: set per call
         self.lean.chunk_kv = self.chunk_kv
+        self.lean.fused = self.fused
         if self.g1 is not None:
             self.g1.dec_attn = self.dec_attn
         if self.g128 is not None:
@@ -178,9 +182,10 @@ def build_executor(model, device, spec: str):
     if base in ("fast", "fast-eager"):
         dec = False if "nodecattn" in flags else (True if "decattn" in flags else None)
         ckv = False if "nochunkkv" in flags else (True if "chunkkv" in flags else None)
+        fz = "fused" in flags and "nofused" not in flags
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
-                            dec_attn=dec, chunk_kv=ckv)
+                            dec_attn=dec, chunk_kv=ckv, fused=fz)
     return SoloExecutor(model, device)
 
 
