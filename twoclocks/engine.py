@@ -97,9 +97,11 @@ class SoloExecutor:
         return torch.argmax(out.logits[0, -1], dim=-1)   # first max = lowest id
 
 
-# Partial final-chunk lengths that get their own graph runner (T4 sweep, evidence/r11_partial_chunks.md:
-# 7-12 ms saved for a first chunk of <= 64 tokens, 1-6 ms after earlier chunks; little gain beyond ~64).
-PARTIAL_GRAPH_LENS = tuple(range(2, 64))
+# Partial final-chunk lengths that get their own graph runner. T4 (evidence/r10_r11_fused_partial.md,
+# evidence/r13_partial_ab.md): bit-identical for every M; saves 10-12 ms for a FIRST chunk of <= 32 tokens
+# (short prompts: TTFT ~31 -> ~19 ms) but end-to-end stress scores were unchanged (within noise) and
+# M=2..63 cost 1.4 GB + 4.9 s warmup. Kept for the short range only, where a short-prompt-only trace gains.
+PARTIAL_GRAPH_LENS = tuple(range(2, 32))
 
 
 class FastExecutor:
