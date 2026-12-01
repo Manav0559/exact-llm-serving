@@ -42,3 +42,13 @@ PC {"tag": "sweep", "M": 127, "past": 256, "lean_ms": 30.62, "graph_ms": 30.66, 
 ```
 
 Graph runner per exact length M is bit-identical at every M tested; saves 7-12 ms for a first chunk of M<=64 and 1-6 ms after past; capture ~0.07 s and 17-52 MiB per runner. Implemented for M=2..63 (commit 120cb29); verification + A/B job tc-r13-partial-ab.
+
+## Diagnostic tc-r12-fdiag (code 4973217)
+
+- rsqrt: all 8,388,607 mismatches are subnormal inputs (bits 0x1..0x7fffff); every normal input matches.
+  RMSNorm feeds rsqrt var+eps >= 1e-6 (normal), so the fused RMSNorm is exact on its whole domain.
+- RoPE: 0 value mismatches when the same 40 batches are replayed. The 14 "diffs" in fused_check were the
+  probe's stride check on the 14 batches with L=1 (size-1 dimension strides differ; no value differs).
+  The model-level test (0 logits diffs, prompts of length 1 and decodes included) covers that layout.
+- Conclusion: all three fused ops are value-exact on the model's domain. Before enabling by default:
+  first-hit (Triton specialization) check and an end-to-end A/B.
