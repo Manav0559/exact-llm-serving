@@ -46,6 +46,7 @@ python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU:
 python tools/live_check.py                                # T4: fresh optimized run on a small trace, oracle check,
                                                           #     per-request timestamps + counters (--trace FILE, --baseline)
 python probes/profile_forward.py                          # T4: kernel time vs GPU idle per chunk / decode / replay
+python tools/figures.py                                   # results/ -> results/figures/ (charts, metric and counter tables; needs matplotlib)
 ```
 
 ## Variants
