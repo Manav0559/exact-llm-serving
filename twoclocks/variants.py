@@ -30,7 +30,7 @@ _SELFTEST: dict[tuple, tuple[str, str]] = {}
 # the decode graph, combinations, then the Transformers forward. Scheduler and prefix reuse stay on.
 FALLBACK_TIERS = tuple(f + g + a for f in ("", "/nofused")
                        for g in ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
-                       for a in ("", "/nodecattn"))        # fused kernels first, then graphs / cached attention
+                       for a in ("", "/nodecattn/nokvbuf"))   # fused first, then graphs / cached attention + KV buffer
 
 
 def checked_executor(model, device, executor: str) -> tuple[str, str]:

@@ -113,7 +113,7 @@ class FastExecutor:
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
                  graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None,
                  chunk_kv: bool | None = None, fused: bool | None = None, partial_graphs: bool = True,
-                 kv_buf: bool = False):
+                 kv_buf: bool = True):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
         runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
@@ -147,7 +147,7 @@ class FastExecutor:
         self.dec_attn = (str(device).startswith("cuda") if dec_attn is None else dec_attn) and math_sdpa_available()
         # cached chunk K/V: exact on the T4 but no measurable gain (evidence/r9_chunk_kv.md) -> off by default
         self.chunk_kv = False if chunk_kv is None else chunk_kv
-        self.kv_buf = kv_buf          # in-place KV append for graph runners (off until verified on the T4)
+        self.kv_buf = kv_buf          # in-place KV append for graph runners (exact on the T4, evidence/r15_kvbuf.md)
         if not graph_decode:
             self.g1 = None
         if not graph_chunk:
@@ -217,7 +217,7 @@ def build_executor(model, device, spec: str):
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
                             dec_attn=dec, chunk_kv=ckv, fused=fz, partial_graphs="nopartial" not in flags,
-                            kv_buf="kvbuf" in flags and "nokvbuf" not in flags)
+                            kv_buf="nokvbuf" not in flags)
     return SoloExecutor(model, device)
 
 
