@@ -88,6 +88,38 @@ def cached_decode_attention(lay, q, k, v, scaling: float, groups: int):
     return torch.matmul(attn, vx[:, :, :S]).to(q.dtype)
 
 
+def cached_chunk_kv(lay, k, v, L: int, groups: int):
+    """Masked prefill chunk (past > 0): the reference passes repeat_kv(k), repeat_kv(v) (fp16 copies of the
+    whole cache, expanded to the query heads) to SDPA. Keep those expanded copies per layer and append only
+    this chunk's L rows (pure copies, so every value is identical). Returns [1, nh, S, hd] views of the
+    buffers; only the head/batch strides differ from the reference's fresh tensors.
+    k, v: the full fp16 cache after this chunk's append."""
+    S = k.shape[-2]
+    nkv, hd = k.shape[1], k.shape[-1]
+    nh = nkv * groups
+    st = getattr(lay, "_tc_chk", None)
+    if st is None or st[2] != S - L or st[0].shape[2] < S:
+        cap = S + 128 * 2
+        kh = torch.empty(1, nh, cap, hd, dtype=k.dtype, device=k.device)
+        vh = torch.empty(1, nh, cap, hd, dtype=v.dtype, device=v.device)
+        if st is not None and st[2] == S - L:
+            kh[:, :, :S - L].copy_(st[0][:, :, :S - L])
+            vh[:, :, :S - L].copy_(st[1][:, :, :S - L])
+            n = S - L
+        else:
+            kh[:, :, :S].copy_(_repeat_kv(k, groups))
+            vh[:, :, :S].copy_(_repeat_kv(v, groups))
+            n = S
+        st = [kh, vh, n]
+        lay._tc_chk = st
+    kh, vh, n = st
+    if n == S - L:
+        kh[:, :, S - L:S].view(1, nkv, groups, L, hd).copy_(k[:, :, S - L:S, None].transpose(2, 3).expand(1, nkv, groups, L, hd))
+        vh[:, :, S - L:S].view(1, nkv, groups, L, hd).copy_(v[:, :, S - L:S, None].transpose(2, 3).expand(1, nkv, groups, L, hd))
+        st[2] = S
+    return kh[:, :, :S], vh[:, :, :S]
+
+
 class LeanQwen2:
     def __init__(self, model):
         cfg = model.config
@@ -112,6 +144,7 @@ class LeanQwen2:
                                 m.down_proj.weight))
         self.dtype = self.embed.dtype
         self.dec_attn = False         # cached decode attention (set by FastExecutor)
+        self.chunk_kv = False         # cached expanded K/V for masked prefill chunks (set by FastExecutor)
 
     def _rms(self, x, w):
         xf = x.to(torch.float32)
@@ -165,7 +198,9 @@ class LeanQwen2:
                 o = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, scale=self.scaling,
                                                    is_causal=is_causal, enable_gqa=True)
             else:
-                o = F.scaled_dot_product_attention(q, _repeat_kv(k, self.groups), _repeat_kv(v, self.groups),
+                ke, ve = (cached_chunk_kv(cache.layers[li], k, v, L, self.groups) if self.chunk_kv
+                          else (_repeat_kv(k, self.groups), _repeat_kv(v, self.groups)))
+                o = F.scaled_dot_product_attention(q, ke, ve,
                                                    attn_mask=mask, dropout_p=0.0, scale=self.scaling,
                                                    is_causal=False)
             o = o.transpose(1, 2).contiguous().reshape(1, L, -1).contiguous()

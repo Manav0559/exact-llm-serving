@@ -29,7 +29,7 @@ _SELFTEST: dict[tuple, tuple[str, str]] = {}
 # Fallback order if the warmup self-test finds a mismatch: drop cached decode attention, the chunk graph,
 # the decode graph, combinations, then the Transformers forward. Scheduler and prefix reuse stay on.
 FALLBACK_TIERS = tuple(g + a for g in ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
-                       for a in ("", "/nodecattn"))      # cached decode attention is its own tier
+                       for a in ("", "/nochunkkv", "/nodecattn", "/nodecattn/nochunkkv"))   # cached-attention pieces
 
 
 def checked_executor(model, device, executor: str) -> tuple[str, str]:

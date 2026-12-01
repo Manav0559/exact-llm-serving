@@ -357,7 +357,7 @@ def test_engine_with_cached_decode_attention_exact():
     from twoclocks.variants import make_variant, _SELFTEST
     model = tiny_model(81)
     rng = random.Random(82)
-    os.environ["TC_EXECUTOR"] = "fast-eager/decattn"
+    os.environ["TC_EXECUTOR"] = "fast-eager/decattn/chunkkv"
     try:
         with sdpa_kernel([SDPBackend.MATH]):
             _SELFTEST.clear()
@@ -365,10 +365,37 @@ def test_engine_with_cached_decode_attention_exact():
                 reqs = envelope_trace(rng, t == 1)
                 check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"), pressure=t == 1)
             e = make_variant(ctx_for(model), "optimized")
-            assert e.counters["fast_selftest"] == "ok" and e.exec.dec_attn, e.counters
+            assert e.counters["fast_selftest"] == "ok" and e.exec.dec_attn and e.exec.chunk_kv, e.counters
     finally:
         os.environ.pop("TC_EXECUTOR", None)
         _SELFTEST.clear()
+
+
+def test_cached_chunk_kv_matches_repeat_kv():
+    """cached_chunk_kv returns exactly repeat_kv(k), repeat_kv(v) for each chunk, across appends, rebuilds and
+    buffer growth; SDPA on the views equals SDPA on the reference tensors."""
+    from twoclocks.lean import _repeat_kv, cached_chunk_kv
+    import torch.nn.functional as F
+    from types import SimpleNamespace
+    torch.manual_seed(6)
+    lay = SimpleNamespace()
+    k = torch.randn(1, 2, 128, 128)
+    v = torch.randn(1, 2, 128, 128)
+    for step in range(7):
+        L = 128 if step < 6 else 37
+        k = torch.cat([k, torch.randn(1, 2, L, 128)], dim=-2)
+        v = torch.cat([v, torch.randn(1, 2, L, 128)], dim=-2)
+        if step == 3:
+            lay = SimpleNamespace()
+        ke, ve = cached_chunk_kv(lay, k, v, L, 6)
+        assert torch.equal(ke, _repeat_kv(k, 6)) and torch.equal(ve, _repeat_kv(v, 6)), step
+        S = k.shape[-2]
+        q = torch.randn(1, 12, L, 128)
+        pos = torch.arange(S - L, S)
+        mask = (torch.arange(S)[None, :] <= pos[:, None]).view(1, 1, L, S)
+        a = F.scaled_dot_product_attention(q, _repeat_kv(k, 6), _repeat_kv(v, 6), attn_mask=mask, scale=128 ** -0.5)
+        b = F.scaled_dot_product_attention(q, ke, ve, attn_mask=mask, scale=128 ** -0.5)
+        assert torch.equal(a, b), step
 
 
 if __name__ == "__main__":

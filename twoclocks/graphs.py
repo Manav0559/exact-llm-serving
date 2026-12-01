@@ -20,7 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_decode_attention
+from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_chunk_kv, cached_decode_attention
 
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
@@ -44,6 +44,7 @@ class SegmentRunner:
     def __init__(self, lean: LeanQwen2, L: int, eager: bool = False):
         self.l, self.L, self.eager = lean, L, eager
         self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
+        self.chunk_kv = False         # cached expanded K/V for masked chunks (set per FastExecutor)
         dev = lean.embed.device
         n = len(lean.layers)
         self.n = n
@@ -149,7 +150,9 @@ class SegmentRunner:
                 o = F.scaled_dot_product_attention(self.q[i], k, v, attn_mask=None, dropout_p=0.0,
                                                    scale=l.scaling, is_causal=is_causal, enable_gqa=True)
             else:
-                o = F.scaled_dot_product_attention(self.q[i], _repeat_kv(k, l.groups), _repeat_kv(v, l.groups),
+                ke, ve = (cached_chunk_kv(lay, k, v, L, l.groups) if self.chunk_kv
+                          else (_repeat_kv(k, l.groups), _repeat_kv(v, l.groups)))
+                o = F.scaled_dot_product_attention(self.q[i], ke, ve,
                                                    attn_mask=mask, dropout_p=0.0, scale=l.scaling,
                                                    is_causal=False)
             self.attn_in_v[i].copy_(o.transpose(1, 2))
