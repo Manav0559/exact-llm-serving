@@ -98,10 +98,11 @@ class SoloExecutor:
 
 
 # Partial final-chunk lengths that get their own graph runner. T4 (evidence/r10_r11_fused_partial.md,
-# evidence/r13_partial_ab.md): bit-identical for every M; saves 10-12 ms for a FIRST chunk of <= 32 tokens
-# (short prompts: TTFT ~31 -> ~19 ms) but end-to-end stress scores were unchanged (within noise) and
-# M=2..63 cost 1.4 GB + 4.9 s warmup. Kept for the short range only, where a short-prompt-only trace gains.
-PARTIAL_GRAPH_LENS = tuple(range(2, 32))
+# evidence/r13_partial_ab.md): bit-identical for every M in 2..63 (124 cases); a FIRST chunk of M <= 63 drops
+# from ~31-36 ms (lean) to ~19-26 ms, which matters for short-prompt-only traces (first-hit run r17: prompts
+# of 37-99 tokens took ~36 ms on the lean path vs 17 ms for 3 tokens). End-to-end stress was neutral;
+# cost 1.4 GB + ~5 s warmup (peak ~4.9 GB of 15 GB). Beyond 63 the gain is small.
+PARTIAL_GRAPH_LENS = tuple(range(2, 64))
 
 
 class FastExecutor:
