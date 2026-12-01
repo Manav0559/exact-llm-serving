@@ -33,7 +33,7 @@ except Exception:              # CPU-only machines: the module imports, kernels 
 
 BLOCK = 1024
 ALL_OPS = frozenset({"rms", "rope", "act"})
-DEFAULT_OPS = frozenset()   # set only after probes/fused_check.py passes on the T4 and an end-to-end A/B
+DEFAULT_OPS = ALL_OPS      # verified on the T4: exact (evidence/r10_r11_fused_partial.md), +1.17 Burst / +1.52 Pressure (evidence/r14_fused_ab.md)
 
 if HAVE_TRITON:
     @triton.jit
