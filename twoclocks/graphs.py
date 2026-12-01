@@ -20,7 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .lean import LeanQwen2, _repeat_kv, _rotate_half, cached_chunk_kv, cached_decode_attention
+from .lean import LeanQwen2, _repeat_kv, _rotate_half, append_kv, cached_chunk_kv, cached_decode_attention
 
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
@@ -46,6 +46,7 @@ class SegmentRunner:
         self.l, self.L, self.eager, self.fused = lean, L, eager, fused
         self.dec_attn = False         # cached decode attention (set per FastExecutor before each run)
         self.chunk_kv = False         # cached expanded K/V for masked chunks (set per FastExecutor)
+        self.kv_buf = False           # preallocated KV append instead of torch.cat (set per FastExecutor)
         dev = lean.embed.device
         n = len(lean.layers)
         self.n = n
@@ -139,6 +140,8 @@ class SegmentRunner:
             lay = layers[i]
             if first and not getattr(lay, "is_initialized", False):
                 k, v = cache.update(self.k[i], self.v[i], i)       # lazy init on first use
+            elif self.kv_buf:
+                k, v = append_kv(lay, self.k[i], self.v[i])          # in-place append (pure copies)
             else:
                 lay.keys = torch.cat([lay.keys, self.k[i]], dim=-2)
                 lay.values = torch.cat([lay.values, self.v[i]], dim=-2)

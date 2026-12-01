@@ -88,6 +88,41 @@ def cached_decode_attention(lay, q, k, v, scaling: float, groups: int):
     return torch.matmul(attn, vx[:, :, :S]).to(q.dtype)
 
 
+KV_GROW = 256              # rows added beyond the current length when a KV buffer is (re)allocated
+
+
+def append_kv(lay, k_new, v_new):
+    """Append this forward's K/V rows to a cache layer without copying the whole cache.
+
+    DynamicCache appends with torch.cat, which copies every existing row each step. Here each layer owns a
+    preallocated buffer; the new rows are copied in and lay.keys / lay.values become views of the first S
+    rows. Values are pure copies, so they are bit-identical. Ownership rules keep shared prefixes safe:
+      - the buffer is used in place only if lay.keys is still the view this function produced (same data
+        pointer and length); otherwise (fresh layer, prefix-restored layer, follower detach, or a lean path
+        that appended with torch.cat) a new private buffer is allocated and the current rows are copied;
+      - views handed to PrefixStore stay valid: later appends write only rows beyond them, and growth
+        allocates a new buffer instead of moving the old one."""
+    S0, L = lay.keys.shape[-2], k_new.shape[-2]
+    S = S0 + L
+    st = getattr(lay, "_tc_kv", None)
+    if (st is None or st[2] != S0 or st[0].shape[2] < S or lay.keys.data_ptr() != st[0].data_ptr()
+            or lay.values.data_ptr() != st[1].data_ptr()):
+        b, h, _, d = lay.keys.shape
+        kb = torch.empty(b, h, S + KV_GROW, d, dtype=lay.keys.dtype, device=lay.keys.device)
+        vb = torch.empty(b, h, S + KV_GROW, d, dtype=lay.values.dtype, device=lay.values.device)
+        kb[:, :, :S0].copy_(lay.keys)
+        vb[:, :, :S0].copy_(lay.values)
+        st = [kb, vb, S0]
+        lay._tc_kv = st
+    kb, vb = st[0], st[1]
+    kb[:, :, S0:S].copy_(k_new)
+    vb[:, :, S0:S].copy_(v_new)
+    st[2] = S
+    lay.keys = kb[:, :, :S]
+    lay.values = vb[:, :, :S]
+    return lay.keys, lay.values
+
+
 def cached_chunk_kv(lay, k, v, L: int, groups: int):
     """Masked prefill chunk (past > 0): the reference passes repeat_kv(k), repeat_kv(v) (fp16 copies of the
     whole cache, expanded to the query heads) to SDPA. Keep those expanded copies per layer and append only

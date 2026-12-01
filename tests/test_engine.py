@@ -398,6 +398,30 @@ def test_cached_chunk_kv_matches_repeat_kv():
         assert torch.equal(a, b), step
 
 
+def test_kv_buffer_append_exact_and_prefix_safe():
+    """In-place KV append (graph runners, eager mode on CPU): replays with shared prefixes, repeats, partial
+    chunks and decodes stay exact; caches handed to the prefix store are never overwritten."""
+    import os
+    from twoclocks.variants import make_variant, _SELFTEST
+    model = tiny_model(91)
+    rng = random.Random(92)
+    base = [rng.randrange(512) for _ in range(700)]
+    reqs = [dict(request_id="a", arrival_ms=0, prompt_ids=base[:600], output_tokens=30),
+            dict(request_id="b", arrival_ms=0, prompt_ids=base[:300], output_tokens=20),
+            dict(request_id="c", arrival_ms=5, prompt_ids=base[:600], output_tokens=25),
+            dict(request_id="d", arrival_ms=5, prompt_ids=base[:256] + [1, 2, 3], output_tokens=12),
+            dict(request_id="e", arrival_ms=40, prompt_ids=base[:128], output_tokens=300)]
+    os.environ["TC_EXECUTOR"] = "fast-eager/kvbuf"
+    try:
+        _SELFTEST.clear()
+        check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
+        e = make_variant(ctx_for(model), "optimized")
+        assert e.counters["fast_selftest"] == "ok" and e.exec.kv_buf, e.counters
+    finally:
+        os.environ.pop("TC_EXECUTOR", None)
+        _SELFTEST.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
