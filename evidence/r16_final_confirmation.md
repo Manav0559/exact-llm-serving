@@ -30,3 +30,12 @@ All 18 trials exact; all guards pass. Figures: evidence/kaggle_practice_r16/figu
 40/40 replays exact, all guards pass, selftest ok in every process. The two jobs ran at the same
 time on two Kaggle VMs (machine-to-machine noise applies, but the gap is far larger than it).
 Estimated latency points on such traces: ~39/40 (from ~33/40 before tonight's changes).
+
+## Machine caveat (added after review)
+
+The final job's VM ran the baseline ~13% slower than the 'before' job's VM (baseline wall_s per trace,
+same seeds: e.g. 30.4 vs 26.9 s, 34.8 vs 30.6 s), i.e. a Colab-like CPU; this inflates the final ratios.
+Same-machine A/Bs give the honest increments: cached decode attention +1.19 Burst / +0.67 Pressure
+(evidence/r8_ab_end_to_end.md), fused kernels +1.17 / +1.52 (evidence/r14_fused_ab.md), the rest
+neutral or small. On a fast-CPU (Kaggle r8-ab-like) machine the final engine is ~17.4 / ~18.2 per trace;
+on a Colab-like machine ~19.5 / ~19.5. Latency points: ~35-39 of 40 depending on the judge machine.

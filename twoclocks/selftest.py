@@ -4,6 +4,8 @@ Runs once per process inside the first make_engine call (the judge's warmup), on
 prompts (seeded token ids, never request data). Covers:
   - a 300-token prompt: non-final full chunks (logits skipped), then a partial final chunk;
   - a 256-token prompt: a non-final chunk, then a FULL 128-token final chunk;
+  - a 145-token prompt (final chunk of 17 after past) and a 20-token prompt (first chunk of 20):
+    both run the per-length partial-chunk graph runners;
   - decodes after each prompt (70 after the first: crosses the cached-attention buffer growth),
     the final KV caches, and a cache restored from a prefix snapshot.
 Only logits that are ever used are compared: final prefill chunks and decodes.
@@ -46,6 +48,8 @@ def _one(model, device, ex, prompt, tag, n_decode: int = 4):
     for li, (l1, l2) in enumerate(zip(ref_cache.layers, req.cache.layers)):
         if not (torch.equal(l1.keys, l2.keys) and torch.equal(l1.values, l2.values)):
             return f"fail:{tag}:kv{li}"
+    if snapshot is None:                     # prompt shorter than one full chunk: no prefix case
+        return "ok"
     # prefix-restored cache (as PrefixStore does), then chunk [128, 256) as a final chunk
     r2 = Req("selftest-prefix-" + tag, prompt, 1, 1)
     r2.cache = new_cache(model)
@@ -63,7 +67,10 @@ def fast_selftest(model, device, make_executor) -> str:
     vocab = min(int(model.config.vocab_size), 150_000)
     ex = make_executor()
     from .lean import DEC_ATTN_GROW
-    for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4)):
+    # p300: non-final full chunks, partial final chunk 44 (lean path), 70 decodes (cached-attention growth)
+    # p256: full final chunk (128-graph); p145: partial final chunk 17 after past (per-length graph);
+    # p20: a first chunk of 20 tokens (per-length graph, no past)
+    for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4), (145, "p145", 4), (20, "p20", 4)):
         res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag, nd)
         if res != "ok":
             return res
