@@ -77,8 +77,9 @@ python tools/figures.py                                   # results/ -> results/
     `torch.cat` over the whole cache; ownership checks keep prefix snapshots safe (`evidence/r15_kvbuf.md`).
   - A warmup self-test checks bit-identity against the provided model (six synthetic prompts covering
     full/partial/first chunks, graph and lean paths, 70 decodes, a prefix-restored cache). On a
-    mismatch it falls back one tier at a time: fused kernels off, then chunk graphs, decode graph,
-    cached attention + KV buffer, then the Transformers forward. Scheduler order and prefix reuse stay
+    mismatch it tries the tiers in `variants.FALLBACK_TIERS` order: with fused kernels on, it switches
+    off the chunk graphs, the decode graph, both, and cached attention + KV buffer in turn; then the
+    same eight combinations with fused kernels off; then the Transformers forward. Scheduler order and prefix reuse stay
     on in every tier. Counters `executor` and `fast_selftest` record the tier used and why.
 - State across replays: every `make_engine` call starts with an empty queue, empty KV caches and an
   empty prefix store. The per-process CUDA-graph runners keep only weights views and static
