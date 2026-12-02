@@ -95,7 +95,18 @@ def main():
     ap.add_argument("--traces", type=int, default=10)
     ap.add_argument("--policies", nargs="+", default=["round"])
     ap.add_argument("--detail", action="store_true")
+    ap.add_argument("--fast", default=None, help="decode,chunk ms of our engine (default 19,28)")
+    ap.add_argument("--base", default=None, help="decode,chunk ms of the reference engine (default 37,40)")
     a = ap.parse_args()
+    global FAST, BASE
+    if a.fast:
+        d, c = map(float, a.fast.split(","))
+        FAST = Costs(decode_ms=d, decode_per_ctx_ms=FAST.decode_per_ctx_ms, chunk_ms=c,
+                     chunk_per_ctx_ms=FAST.chunk_per_ctx_ms, step_overhead_ms=FAST.step_overhead_ms)
+    if a.base:
+        d, c = map(float, a.base.split(","))
+        BASE = Costs(decode_ms=d, decode_per_ctx_ms=BASE.decode_per_ctx_ms, chunk_ms=c,
+                     chunk_per_ctx_ms=BASE.chunk_per_ctx_ms, step_overhead_ms=BASE.step_overhead_ms)
     tot = {p: {False: [], True: []} for p in a.policies}
     for seed in a.seeds:
         for t, pressure, reqs in traces(seed, a.traces):
