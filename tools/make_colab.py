@@ -9,6 +9,7 @@ runs the main practice experiment (baseline/optimized/ablation, 3 trials), then 
 import argparse
 import base64
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def main():
                     help="official practice run: python tools/practice.py -> results/, then download a zip")
     a = ap.parse_args()
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip()
-    zip_path = ROOT.parent / "06_colab" / "src.zip"
+    zip_path = Path(os.environ.get("TC_COLAB_DIR", ROOT.parent / "06_colab")) / "src.zip"
     subprocess.run(["git", "archive", "--format=zip", "-o", str(zip_path), "HEAD"], check=True, cwd=ROOT)
     b64 = base64.b64encode(zip_path.read_bytes()).decode()
     cells = [
