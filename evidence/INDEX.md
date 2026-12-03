@@ -52,6 +52,7 @@ ship commit (tag `final-2dec-b`).
 | `r25_exact_batched_decode_plan.md` | Plan + Stage 0: which cuBLAS kernels the oracle's M=1 Linears run | gemv2T (q/o/gate/up), gemvx (k/v/down/lm_head) | proceed to Stage 1 |
 | `r26_fprev_stage1.md`, `fprev/merges_*.json` | FPRev order recovery on the T4 (k_proj gemvx, q_proj gemv2T) | both orders reproduced bit-exact on ~1e6 rows each; bias added after the root in fp32 | Stage 1 pass -> Stage 2 (batched Triton kernels) |
 | `r27_fprev_stage2_all_shapes.md` | Order recovery for every decode Linear (o, gate/up, down K=8960, lm_head) + final-engine profile | all exact on ~0.3-1e6 rows each: gemv2T:16:512 (q/o/gate/up), gemvx:32 (k/v/down), gemvx:8 (lm_head); decode 17.7 ms of which GEMM 14.7 | batched kernels on the real weights next |
+| `r28_batched_gemv_t4.md` | Batched Triton GEMV (B=8) vs F.linear on real weights, layers 0 and 14 | 0/20000 diff rows for every Linear with its measured family; 1.82x faster per layer (8x cuBLAS 3.79 -> 2.08 ms) | tune launch config (order-preserving), then Stage 3 integration |
 
 ## Machine sensitivity
 
