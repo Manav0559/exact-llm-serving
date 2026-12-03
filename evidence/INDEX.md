@@ -29,6 +29,8 @@ ship commit (tag `final-2dec-b`).
 | `r15_kvbuf.md` | In-place KV append | decode -1.1% | adopted |
 | `r16_final_confirmation.md` | Final engine vs before 2 Dec, stress seeds 3-4 | ~19.6 / ~19.5 vs ~16.8 / ~16.1 (Colab-like CPU VM) | confirmed |
 
+| `r25`-`r31` (below) | Exact batched decode (`TC_BATCH=3`) | round 1.3-1.9x faster than B singles (B=3-8), bit-exact; stress Burst +0.55 (seed 2), Pressure +1.17 (seed 3), every trace exact | adopted 3 Dec (T4 re-verify of the new default pending) |
+
 ## Evaluated and rejected
 
 | File | Idea | Why rejected |
@@ -45,7 +47,7 @@ ship commit (tag `final-2dec-b`).
 | `r20_logits.md` | `TC_FINAL_LOGITS=last` (oracle with logits_to_keep=1) | exact on stress with last-row graph runners |
 | `r23_follow.md` | `TC_FOLLOW=1` (repeated prompt re-sends the earlier request's tokens) | exact with the final engine; enable only if the organizers allow it |
 
-## Research: exact batched decode (in progress, not in the shipped engine)
+## Exact batched decode: how it was built
 
 | File | Tested | Result | Decision |
 |---|---|---|---|
@@ -59,3 +61,7 @@ ship commit (tag `final-2dec-b`).
 `r8_ab_end_to_end.md`, `r16_final_confirmation.md`: the reference engine is CPU-bound, ours is GPU-bound,
 so the same code scores ~1.9-2.1x on a Colab-like CPU and ~1.5-1.7x (before 2 Dec's speed-ups) on a
 faster-CPU VM. Expected latency points: ~35-39 of 40 depending on the judge machine.
+| `r29_batched_gemv_b1_lmhead.md` | Batched GEMV incl. lm_head; B=1 cost | 0 diff rows; B=8 1.2-2.1x faster than 8x cuBLAS, lm_head 3.67x; B=1 ~3x slower | batch only at B >= threshold |
+| `r29_sim_batched_decode.md` | Scheduler simulation of a batched round (`tools/diag_traces.py`) | threshold 3 ~+1 point (Colab-like), ~+4.7 (fast CPU); high thresholds hurt Pressure (mode switches) | threshold 3 |
+| `r30_stage3_batched_decode_t4.md` | Stage 3 engine integration on the T4 (eager round) | exact (720 rows, 0 diffs) but 0.41-0.90x of graph singles (launch-bound) | graph-capture the round |
+| `r31_batched_decode_stress_ab.md` | Graph segments per B, tuned launch configs (114 configs, all exact), q/K/V row prep in graph; stress A/B seeds 2 and 3 | round B3 1.30x, B4 1.46x, B6 1.87x, B8 1.50x; seed 2 Burst 18.10 -> 18.65; seed 3 Pressure 18.83 -> 20.0; 40/40 replays exact, all guards pass, no fallback | adopted as default (`TC_BATCH=3`) |

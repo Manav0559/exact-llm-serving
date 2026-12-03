@@ -26,11 +26,13 @@ _COSTS: dict[int, tuple[float, float]] = {}
 _SELFTEST: dict[tuple, tuple[str, str]] = {}
 
 
-# Fallback order if the warmup self-test finds a mismatch: drop cached decode attention, the chunk graph,
-# the decode graph, combinations, then the Transformers forward. Scheduler and prefix reuse stay on.
-FALLBACK_TIERS = tuple(bt + f + g + a for bt in ("", "/nobatch") for f in ("", "/nofused")
+# Fallback order if the warmup self-test finds a mismatch: each tier is tried with batched decode, then
+# without it (so a batching-only failure costs only batching); tiers drop the fused kernels, the chunk
+# graph, the decode graph, cached attention + KV buffer and combinations, then the Transformers forward.
+# Scheduler and prefix reuse stay on.
+FALLBACK_TIERS = tuple(f + g + a + bt for f in ("", "/nofused")
                        for g in ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
-                       for a in ("", "/nodecattn/nokvbuf"))   # fused first, then graphs / cached attention + KV buffer
+                       for a in ("", "/nodecattn/nokvbuf") for bt in ("", "/nobatch"))
 
 
 def checked_executor(model, device, executor: str) -> tuple[str, str]:
@@ -106,7 +108,8 @@ def make_variant(context, variant: str):
         raise ValueError(f"unknown variant {variant!r}")
     ablate = os.environ.get("TC_ABLATE", "executor") if variant == "ablation" else None
     executor = os.environ.get("TC_EXECUTOR", "fast") if _is_qwen(model) and ablate != "executor" else "solo"
-    batch_t = int(os.environ.get("TC_BATCH", "0"))         # exact batched decode threshold; 0 = off (default)
+    # exact batched decode when >= TC_BATCH requests decode (default 3, evidence r31); TC_BATCH=0 turns it off
+    batch_t = int(os.environ.get("TC_BATCH", "3")) if ablate != "batch" else 0
     if batch_t and executor.startswith("fast"):
         executor += "/batch"
     executor, selftest = checked_executor(model, device, executor) if _is_qwen(model) else (executor, "n/a")

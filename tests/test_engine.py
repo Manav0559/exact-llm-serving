@@ -302,8 +302,8 @@ def test_tiered_selftest_fallback():
     model = tiny_model(71)
     rng = random.Random(72)
     reqs = envelope_trace(rng, False)
-    expect = {(128,): "fast-eager/nochunkgraph", (1,): "fast-eager/nodecodegraph",
-              (1, 128): "fast-eager/nochunkgraph/nodecodegraph"}
+    expect = {(128,): "fast-eager/batch/nochunkgraph", (1,): "fast-eager/batch/nodecodegraph",
+              (1, 128): "fast-eager/batch/nochunkgraph/nodecodegraph"}       # batched decode on (default)
     os.environ["TC_EXECUTOR"] = "fast-eager"
     try:
         for broken, spec in expect.items():
@@ -321,7 +321,30 @@ def test_tiered_selftest_fallback():
         variants._SELFTEST.clear()
         os.environ.pop("TC_EXECUTOR", None)
     e = make_variant(ctx_for(model), "optimized")
-    assert e.counters["fast_selftest"] == "ok" and e.counters["executor"] == "fast", e.counters
+    assert e.counters["fast_selftest"] == "ok" and e.counters["executor"] == "fast/batch", e.counters
+
+
+def test_batching_only_failure_drops_only_batching():
+    """If only the batched round mismatches at warmup, the next tier is the same fast path without batching
+    (graphs, fused kernels, cached attention kept), and replays stay exact."""
+    from twoclocks import batched_decode, variants
+    from twoclocks.variants import make_variant
+    real = batched_decode.BatchedDecoder.run
+
+    def broken(self, caches, toks):
+        am, logits = real(self, caches, toks)
+        return (am + 1) % 512, logits + 1
+    batched_decode.BatchedDecoder.run = broken
+    model = tiny_model(73)
+    try:
+        variants._SELFTEST.clear()
+        e = make_variant(ctx_for(model), "optimized")
+        assert e.counters["executor"] == "fast/batch/nobatch", e.counters
+        assert e.exec.batched is None and e.counters["fast_selftest"].startswith("fast/batch=fail:batched"), e.counters
+        check_exact(model, envelope_trace(random.Random(74), False), lambda: make_variant(ctx_for(model), "optimized"))
+    finally:
+        batched_decode.BatchedDecoder.run = real
+        variants._SELFTEST.clear()
 
 
 def test_cached_decode_attention_matches_math_sdpa():

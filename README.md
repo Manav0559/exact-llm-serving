@@ -75,9 +75,21 @@ python tools/figures.py                                   # results/ -> results/
     contraction (`evidence/r10_r11_fused_partial.md`, `evidence/r14_fused_ab.md`).
   - In-place KV append (`lean.py: append_kv`): each layer appends into a private buffer instead of
     `torch.cat` over the whole cache; ownership checks keep prefix snapshots safe (`evidence/r15_kvbuf.md`).
+  - Exact batched decode (`batched_decode.py`, `triton_gemv.py`): when 3 or more requests are
+    decoding, one forward advances all of them, reading each weight matrix once instead of once per
+    request. Batching normally changes cuBLAS's summation order, so the Triton GEMV kernels replay the
+    order cuBLAS uses for one row (recovered on the T4 with FPRev, Xie et al., ATC '25: per-lane
+    sequential chains plus a shuffle tree for gemvx; 512-wide segments and a sequential lane sum for
+    gemv2T; bias added in fp32 after the sum). RMSNorm, KV append and attention stay per request;
+    everything else in the round is captured as CUDA graphs per batch size at warmup. Bit-identical to
+    single decodes on the T4 (720 rows, 0 diffs); round 1.3-1.9x faster than B single decodes for
+    B = 3-8; stress A/B over two seeds: Burst +0.55, Pressure +1.17, every trace exact
+    (`evidence/r25`-`r31`).
   - A warmup self-test checks bit-identity against the provided model (six synthetic prompts covering
-    full/partial/first chunks, graph and lean paths, 70 decodes, a prefix-restored cache). On a
-    mismatch it tries the tiers in `variants.FALLBACK_TIERS` order: with fused kernels on, it switches
+    full/partial/first chunks, graph and lean paths, 70 decodes, a prefix-restored cache; with batching
+    on, also batched rounds of 3 and 8 requests row by row). On a mismatch it tries the tiers in
+    `variants.FALLBACK_TIERS` order, each tier first with batched decode and then without it
+    (`/nobatch`): with fused kernels on, it switches
     off the chunk graphs, the decode graph, both, and cached attention + KV buffer in turn; then the
     same eight combinations with fused kernels off; then the Transformers forward. Scheduler order and prefix reuse stay
     on in every tier. Counters `executor` and `fast_selftest` record the tier used and why.
@@ -100,8 +112,9 @@ regenerating `results/practice.json` from that commit.
 |---|---|---|
 | `TC_FINAL_LOGITS` | `all` | How the oracle computes a prefill forward's logits: `all` = default Transformers call (every row), `last` = `logits_to_keep=1`. They differ in fp16 bits on the T4; both modes are verified exact against a matching oracle. |
 | `TC_FOLLOW` | `0` | `1` = follower mode: a request whose prompt equals an earlier one in the same replay re-emits that request's committed tokens (the identical computation), then continues from its KV. Off by default. |
+| `TC_BATCH` | `3` | Exact batched decode when at least this many requests are decoding; `0` turns it off (also `TC_ABLATE=batch`). |
 | `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus`. |
-| `TC_ABLATE` | `executor` | Which mechanism the `ablation` variant replaces: `executor`, `prefix`, `scheduler`. |
+| `TC_ABLATE` | `executor` | Which mechanism the `ablation` variant replaces: `executor`, `prefix`, `scheduler`, `batch`. |
 | `TC_EXECUTOR` | `fast` | Executor spec with optional flags: `/nofused`, `/fused=rms+act`, `/nodecattn`, `/nokvbuf`, `/nopartial`, `/nochunkgraph`, `/nodecodegraph`, `/chunkkv` (experiments only). |
 
 ## Evaluated and not adopted
