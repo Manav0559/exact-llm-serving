@@ -36,6 +36,46 @@ def traces(seed, n):
     return [(t, t % 2 == 1, make_trace(rng, pools, t % 2 == 1)) for t in range(n)]
 
 
+class BatchedRoundSim:
+    """Simulation-only cost model of exact batched decode (evidence/r28): round order, but when at least
+    T requests are decoding, all their decodes run as ONE batched forward whose cost is
+      layers' GEMVs  12.4 ms x (3.1 + 0.057 (B-1))   (batched kernel ~3.1x one cuBLAS M=1 at B=1, ~3.5x at 8)
+      lm_head         2.4 ms x (1 + (B-1)/7)         (4.5 ms at B=1 -> 9.0 at B=8, scaled to the profile)
+      per row         3.0 ms + 4 ms per 1k context   (norms, RoPE, attention, KV: stay per request)
+    then the tokens are committed in admission order; then one prefill chunk as usual. GEMV constants are
+    T4 measurements before launch tuning (tune_scale < 1 models a faster kernel)."""
+
+    name = "batched"
+
+    def __init__(self, threshold: int, tune_scale: float = 1.0):
+        self.T, self.s = threshold, tune_scale
+
+    def pick_admit(self, queue, eng):
+        return queue[0]
+
+    def run_step(self, eng, emit):
+        decs = [r for r in eng.active if r.decoding and r.out]
+        if len(decs) >= self.T:
+            B = len(decs)
+            ms = (12.4 * (3.1 + 0.057 * (B - 1)) + 2.4 * (1 + (B - 1) / 7)) * self.s
+            ms += sum(3.0 + 4.0 * r.cache.n / 1000 for r in decs)
+            clock = eng.model.clock
+            clock.t += ms / 1000
+            saved = eng.model.c
+            eng.model.c = Costs(decode_ms=0.0, decode_per_ctx_ms=0.0, chunk_ms=saved.chunk_ms,
+                                chunk_per_ctx_ms=saved.chunk_per_ctx_ms, step_overhead_ms=saved.step_overhead_ms)
+            for r in decs:
+                eng.decode(r, emit)
+            eng.model.c = saved
+        else:
+            for r in decs:
+                eng.decode(r, emit)
+        for r in eng.active:
+            if r.prefilling:
+                eng.prefill_chunk(r, emit)
+                break
+
+
 def policy_factory(name):
     from twoclocks import policies
     if name == "round":
@@ -54,6 +94,11 @@ def policy_factory(name):
     if name.startswith("roundslack"):
         kw = {k: float(v) for k, v in (part.split("=") for part in filter(None, name.partition(":")[2].split(",")))}
         return lambda: policies.RoundSlackPolicy(decode_ms=FAST.decode_ms, chunk_ms=FAST.chunk_ms, **kw)
+    if name.startswith("batched:"):
+        parts = name.split(":")[1].split(",")
+        T = int(parts[0])
+        scale = float(parts[1]) if len(parts) > 1 else 1.0
+        return lambda: BatchedRoundSim(T, scale)
     if name.startswith("incumbent"):
         kw = {k: float(v) for k, v in (part.split("=") for part in filter(None, name.partition(":")[2].split(",")))}
         hold = kw.pop("hold", 0.0)
