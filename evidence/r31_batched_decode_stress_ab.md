@@ -29,8 +29,29 @@ All 30 replays: exact_opt = exact_base = 1.0, every guard passes.
 | 9 pressure | 20 / 2.087 | 20 / 3.687 | 20 / 2.648 |
 | **mean burst / pressure** | **18.10 / 20.0** | **18.65 / 20.0** | **17.96 / 20.0** |
 
-## Seed 3 (main e847cc7)
-- off: Burst 20.0, Pressure 18.83 (n = 5 each).
-- TC_BATCH=3: was running when the browser session dropped (account switch); result pending.
+## Stress A/B, seed 3 x 10 traces (main e847cc7, same machine, sequential)
 
-Decision pending seed 3 (adoption rule: >= +0.5 on both seeds or clearly positive mean, no Pressure loss, all exact).
+All 20 replays: exact_opt = exact_base = 1.0, every guard passes. br = batched rounds / batched rows.
+(Recovered from the downloaded notebook outputs after the browser account switch.)
+
+| trace | off: score / ratio (br, executor) | TC_BATCH=3: score / ratio (br, executor) |
+|---|---|---|
+| 0 burst | 20 / 2.297 (0/0, fast) | 20 / 3.809 (123/710, fast/batch) |
+| 1 pressure | 15.49 / 1.549 | 20 / 2.608 (45/218) |
+| 2 burst | 20 / 2.558 | 20 / 3.911 (77/455) |
+| 3 pressure | 18.63 / 1.863 | 20 / 3.210 (43/255) |
+| 4 burst | 20 / 2.354 | 20 / 3.421 (87/581) |
+| 5 pressure | 20 / 2.883 | 20 / 2.899 (97/648) |
+| 6 burst | 20 / 2.237 | 20 / 2.062 (48/219) |
+| 7 pressure | 20 / 2.593 | 20 / 3.698 (84/480) |
+| 8 burst | 20 / 2.617 | 20 / 4.353 (100/669) |
+| 9 pressure | 20 / 2.767 | 20 / 3.058 (50/332) |
+| **mean burst / pressure** | **20.0 / 18.83** | **20.0 / 20.0** |
+
+The batched path ran on every trace (43-123 batched rounds per trace, executor fast/batch, no fallback).
+
+## Decision
+Adoption rule met: seed 2 Burst +0.55 (Pressure capped both), seed 3 Pressure +1.17 (Burst capped both); mean over
+both seeds +0.43 per trace-family, no family loses, all 50 replays exact, all guards pass. Ratios rise on 16 of 20
+trace runs at T=3. Recommended: TC_BATCH=3 on by default, then a full T4 re-verify (selftest, first_hit with a
+>=3-decoder trace, practice, two fresh stress seeds) before re-tagging. TC_BATCH=4 (seed 2 only) was worse than 3.
