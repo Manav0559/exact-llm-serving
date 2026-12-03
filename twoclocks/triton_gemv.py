@@ -135,6 +135,12 @@ CFG = dict(block_n=int(os.environ.get("TC_BG_BN", 16)), num_warps=int(os.environ
            unroll=int(os.environ.get("TC_BG_UNROLL", 1)))
 
 
+# Fastest exact launch config per Linear on the T4 (sweep r30: every listed config bit-exact vs F.linear):
+# (block_n, num_warps, unroll). v_proj shares k_proj's shape, up_proj shares gate_proj's.
+TUNED = {"q_proj": (8, 4, 4), "k_proj": (4, 8, 4), "v_proj": (4, 8, 4), "o_proj": (8, 2, 4),
+         "gate_proj": (8, 2, 4), "up_proj": (8, 2, 4), "down_proj": (16, 4, 4), "lm_head": (16, 2, 4)}
+
+
 def batched_linear(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, family: str,
                    block_n: int | None = None, lanes: int = 32, num_warps: int | None = None,
                    unroll: int | None = None) -> torch.Tensor:

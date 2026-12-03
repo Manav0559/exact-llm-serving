@@ -35,8 +35,10 @@ class BatchedDecoder:
         self.l = lean
         self.use_triton = use_triton
         if use_triton:
-            from .triton_gemv import QWEN_DECODE_FAMILY, batched_linear
+            import os
+            from .triton_gemv import QWEN_DECODE_FAMILY, TUNED, batched_linear
             self._bl, self._fam = batched_linear, QWEN_DECODE_FAMILY
+            self._cfg = {} if os.environ.get("TC_BG_UNTUNED") else TUNED
         self.kv_buf = False                      # set by FastExecutor (same switch as the graph runners)
         self.runners: dict = {}                  # (B, fused) -> BatchedSegmentRunner (graph segments per B)
         self.graphs = use_triton                 # CUDA graphs for the batched segments (CUDA only)
@@ -45,7 +47,8 @@ class BatchedDecoder:
         """x2d: [B, K] -> [B, N], each row equal to F.linear on that row alone (M=1)."""
         if self.use_triton:
             fam, lanes = self._fam[name]
-            return self._bl(x2d.contiguous(), W, b, fam, lanes=lanes)
+            bn, nw, j = self._cfg.get(name, (None, None, None))
+            return self._bl(x2d.contiguous(), W, b, fam, lanes=lanes, block_n=bn, num_warps=nw, unroll=j)
         B, K = x2d.shape
         return torch.cat([F.linear(x2d[i:i + 1].view(1, 1, K), W, b).view(1, -1) for i in range(B)])
 
