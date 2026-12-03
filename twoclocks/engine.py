@@ -114,7 +114,7 @@ class FastExecutor:
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
                  graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None,
                  chunk_kv: bool | None = None, fused: bool | None = None, partial_graphs: bool = True,
-                 kv_buf: bool = True):
+                 kv_buf: bool = True, batched: bool = False):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
         runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
@@ -151,6 +151,11 @@ class FastExecutor:
         # cached chunk K/V: exact on the T4 but no measurable gain (evidence/r9_chunk_kv.md) -> off by default
         self.chunk_kv = False if chunk_kv is None else chunk_kv
         self.kv_buf = kv_buf          # in-place KV append for graph runners (exact on the T4, evidence/r15_kvbuf.md)
+        self.batched = None            # exact batched decode (evidence r25-r29); off unless requested
+        if batched:
+            from . import triton_gemv
+            from .batched_decode import BatchedDecoder
+            self.batched = BatchedDecoder(self.lean, use_triton=triton_gemv.available(device))
         if not graph_decode:
             self.g1 = None
         if not graph_chunk:
@@ -201,6 +206,18 @@ class FastExecutor:
         return torch.argmax(logits[0, -1], dim=-1)
 
 
+    @torch.inference_mode()
+    def run_batched(self, reqs: list, toks: list[int]) -> torch.Tensor:
+        """One exact batched decode for B requests (each row equals that request's single decode)."""
+        self.forwards += len(reqs)
+        self.lean.dec_attn = self.dec_attn
+        self.lean.fused = self.fused
+        self.batched.kv_buf = self.kv_buf
+        am, logits = self.batched.run([r.cache for r in reqs], toks)
+        self.last_logits = logits
+        return am
+
+
 def build_executor(model, device, spec: str):
     """spec = "solo" | "fast" | "fast-eager", optionally followed by "/nochunkgraph", "/nodecodegraph",
     "/nodecattn", "/nochunkkv" (one piece off; set by the tiered self-test in variants.checked_executor) or
@@ -220,7 +237,7 @@ def build_executor(model, device, spec: str):
         return FastExecutor(model, device, runner_mode="eager" if base == "fast-eager" else None,
                             graph_decode="nodecodegraph" not in flags, graph_chunk="nochunkgraph" not in flags,
                             dec_attn=dec, chunk_kv=ckv, fused=fz, partial_graphs="nopartial" not in flags,
-                            kv_buf="nokvbuf" not in flags)
+                            kv_buf="nokvbuf" not in flags, batched="batch" in flags and "nobatch" not in flags)
     return SoloExecutor(model, device)
 
 
@@ -228,8 +245,9 @@ class Engine:
     """Holds queue + active set; each step asks the policy for actions and executes them."""
 
     def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None,
-                 cache_factory=None, executor: str = "solo", follow: bool = False):
+                 cache_factory=None, executor: str = "solo", follow: bool = False, batch_threshold: int = 0):
         self.model, self.device, self.max_active = model, device, max_active
+        self.batch_threshold = batch_threshold   # >0: decode as one batched forward when this many are decoding
         self.cache_factory = cache_factory or (lambda: new_cache(model))
         self.exec = build_executor(model, device, executor)
         self.policy = policy
@@ -290,6 +308,22 @@ class Engine:
         t = self.clock()
         self._decode(r, emit)
         self._ema("decode_ms", self.clock() - t)
+
+    def can_batch(self, n: int) -> bool:
+        return self.batch_threshold > 0 and n >= self.batch_threshold and getattr(self.exec, "batched", None) is not None
+
+    def decode_batched(self, rs: list, emit: Emit):
+        """All of rs advance one token in one exact batched forward; commits in the given (admission) order."""
+        t = self.clock()
+        am = self.exec.run_batched(rs, [r.out[-1] for r in rs])
+        self.counters["forwards_decode"] += len(rs)
+        self.counters["batched_rounds"] = self.counters.get("batched_rounds", 0) + 1
+        self.counters["batched_rows"] = self.counters.get("batched_rows", 0) + len(rs)
+        for i, r in enumerate(rs):
+            r.pending_tok = am[i]
+            self.commit(r, emit)
+            self.trace.append((self.clock(), "D", r.rid))
+        self._ema("batched_ms", self.clock() - t)
 
     def _prefill_chunk(self, r: Req, emit: Emit):
         s, e = r.spans[r.next_span]
@@ -380,8 +414,11 @@ class BaselinePolicy:
         return queue[0]
 
     def run_step(self, eng: Engine, emit: Emit):
-        for r in list(eng.active):
-            if r.decoding and r.out:
+        decs = [r for r in eng.active if r.decoding and r.out]
+        if eng.can_batch(len(decs)):
+            eng.decode_batched(decs, emit)
+        else:
+            for r in decs:
                 eng.decode(r, emit)
         for r in eng.active:
             if r.prefilling:

@@ -485,6 +485,37 @@ def test_recovered_orders_match_t4_merge_lists():
         assert mode == "post32" and canonical(gen(1536), 1536) == canonical(m, 1536), shape
 
 
+def test_batched_decode_plumbing_exact():
+    """Exact batched decode (per-row F.linear backend on CPU): every row equals the single-request decode, and
+    replays with TC_BATCH=2 stay exact vs the oracle, with batched rounds actually used; selftest passes."""
+    import os
+    from twoclocks.variants import make_variant, _SELFTEST
+    model = tiny_model(101)
+    rng = random.Random(102)
+    reqs = [dict(request_id=f"r{i}", arrival_ms=rng.choice([0, 0, 10, 30]),
+                 prompt_ids=[rng.randrange(512) for _ in range(rng.choice([1, 5, 40, 128, 129, 300]))],
+                 output_tokens=rng.randint(3, 20)) for i in range(10)]
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    for spec in ("fast-eager", "fast-eager/decattn"):
+        os.environ["TC_EXECUTOR"] = spec
+        os.environ["TC_BATCH"] = "2"
+        try:
+          with sdpa_kernel([SDPBackend.MATH]):   # cached decode attention mirrors the math backend (CPU)
+            _SELFTEST.clear()
+            check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
+            check_exact(model, envelope_trace(rng, True), lambda: make_variant(ctx_for(model), "optimized"),
+                        pressure=True)
+            e = make_variant(ctx_for(model), "optimized")
+            assert e.counters["fast_selftest"] == "ok" and e.exec.batched is not None, e.counters
+            assert e.exec.dec_attn == ("decattn" in spec), e.counters
+            driver.run_replay(e, reqs)
+            assert e.counters.get("batched_rounds", 0) > 0, e.counters
+        finally:
+            os.environ.pop("TC_EXECUTOR", None)
+            os.environ.pop("TC_BATCH", None)
+            _SELFTEST.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

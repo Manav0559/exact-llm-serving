@@ -28,7 +28,7 @@ _SELFTEST: dict[tuple, tuple[str, str]] = {}
 
 # Fallback order if the warmup self-test finds a mismatch: drop cached decode attention, the chunk graph,
 # the decode graph, combinations, then the Transformers forward. Scheduler and prefix reuse stay on.
-FALLBACK_TIERS = tuple(f + g + a for f in ("", "/nofused")
+FALLBACK_TIERS = tuple(bt + f + g + a for bt in ("", "/nobatch") for f in ("", "/nofused")
                        for g in ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
                        for a in ("", "/nodecattn/nokvbuf"))   # fused first, then graphs / cached attention + KV buffer
 
@@ -106,6 +106,9 @@ def make_variant(context, variant: str):
         raise ValueError(f"unknown variant {variant!r}")
     ablate = os.environ.get("TC_ABLATE", "executor") if variant == "ablation" else None
     executor = os.environ.get("TC_EXECUTOR", "fast") if _is_qwen(model) and ablate != "executor" else "solo"
+    batch_t = int(os.environ.get("TC_BATCH", "0"))         # exact batched decode threshold; 0 = off (default)
+    if batch_t and executor.startswith("fast"):
+        executor += "/batch"
     executor, selftest = checked_executor(model, device, executor) if _is_qwen(model) else (executor, "n/a")
     td, tc = calibrate(model, device, executor) if _is_qwen(model) else (12.0, 25.0)
     kind = os.environ.get("TC_POLICY", "round")
@@ -122,7 +125,8 @@ def make_variant(context, variant: str):
         policy = BaselinePolicy() if kind != "round" else DeadlinePolicy(decode_ms=td, chunk_ms=tc)
     follow = os.environ.get("TC_FOLLOW", "0") == "1"      # off until the organizers confirm it is allowed
     eng = Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
-                 executor=executor, follow=follow)
+                 executor=executor, follow=follow,
+                 batch_threshold=batch_t if ("/batch" in executor and "nobatch" not in executor) else 0)
     from .model import final_logits_mode
     eng.counters["fast_selftest"] = selftest
     eng.counters["executor"] = executor
