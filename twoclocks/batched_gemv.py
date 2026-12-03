@@ -107,3 +107,119 @@ def tree_to_merges(tree, K: int) -> list[tuple[int, int]]:
         return K + len(out) - 1
     go(tree)
     return out
+
+
+# ---------------------------------------------------------------- structured orders (GPU GEMV kernels)
+def structured_merges(K: int, lanes: int, vec: int = 1, layout: str = "interleave", tree: str = "butterfly",
+                      acc_init: str = "first") -> list[tuple[int, int]]:
+    """Merge list for the usual GPU GEMV structure: `lanes` threads each accumulate a sequential chain of
+    products, then the lane partials are combined by a fixed tree.
+      layout "interleave": lane l takes k = blk*lanes*vec + l*vec + v (vec consecutive elements per load);
+              "contiguous": lane l takes the contiguous slice [l*K/lanes, (l+1)*K/lanes).
+      tree "butterfly": xor-shuffle halving (offset lanes/2, lanes/4, ... 1), lane 0's view;
+           "sequential": ((p0 + p1) + p2) + ...
+      acc_init "first": the chain starts from its first product (acc = p0; acc += p1 ...);
+               "zero" gives the same tree for exact zeros, so only "first" is needed here."""
+    assert K % lanes == 0
+    per = K // lanes
+    if layout == "interleave":
+        assert per % vec == 0
+        chains = [[blk * lanes * vec + l * vec + v for blk in range(per // vec) for v in range(vec)]
+                  for l in range(lanes)]
+    else:
+        chains = [list(range(l * per, (l + 1) * per)) for l in range(lanes)]
+    merges: list[tuple[int, int]] = []
+
+    def new(a, b):
+        merges.append((a, b))
+        return K + len(merges) - 1
+    parts = []
+    for ch in chains:
+        cur = ch[0]
+        for k in ch[1:]:
+            cur = new(cur, k)
+        parts.append(cur)
+    if tree == "butterfly":
+        while len(parts) > 1:
+            h = len(parts) // 2
+            parts = [new(parts[i], parts[i + h]) for i in range(h)]
+    else:
+        cur = parts[0]
+        for p in parts[1:]:
+            cur = new(cur, p)
+        parts = [cur]
+    return merges
+
+
+def canonical(merges: list[tuple[int, int]], K: int):
+    """Order-insensitive canonical form of a summation tree (children sorted), for comparing trees."""
+    import sys
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * K + 1000))
+    memo: dict[int, tuple] = {}
+
+    def node(i):
+        if i < K:
+            return i
+        if i in memo:
+            return memo[i]
+        a, b = merges[i - K]
+        ca, cb = node(a), node(b)
+        key = lambda c: c if isinstance(c, int) else c[2]          # noqa: E731
+        t = (ca, cb) if key(ca) <= key(cb) else (cb, ca)
+        memo[i] = (t[0], t[1], min(key(t[0]), key(t[1])))
+        return memo[i]
+    return node(K + len(merges) - 1)
+
+
+def match_structure(merges: list[tuple[int, int]], K: int) -> list[dict]:
+    """Return every structured template that is the same tree as `merges` (up to operand order)."""
+    target = canonical(merges, K)
+    hits = []
+    for lanes in (1, 2, 4, 8, 16, 32, 64, 128, 256):
+        if K % lanes:
+            continue
+        for layout in ("interleave", "contiguous"):
+            for vec in ((1, 2, 4, 8) if layout == "interleave" else (1,)):
+                if (K // lanes) % vec:
+                    continue
+                for tree in ("butterfly", "sequential"):
+                    if tree == "butterfly" and lanes & (lanes - 1):
+                        continue
+                    if canonical(structured_merges(K, lanes, vec, layout, tree), K) == target:
+                        hits.append(dict(lanes=lanes, vec=vec, layout=layout, tree=tree))
+    return hits
+
+
+def gemv2t_merges(K: int, lanes: int = 16, seg: int = 512) -> list[tuple[int, int]]:
+    """cuBLAS gemv2T_kernel_val order recovered on the T4 (evidence/r26_fprev_stage1.md): K split into
+    segments of `seg`; in segment s lane l sums s*seg + l, +lanes, ... (fresh accumulator); per lane the
+    segment sums are added in order ((seg0 + seg1) + seg2 ...); then the lane sums are added sequentially."""
+    assert K % seg == 0 and seg % lanes == 0
+    merges: list[tuple[int, int]] = []
+
+    def new(a, b):
+        merges.append((a, b))
+        return K + len(merges) - 1
+    lane_tot = []
+    for l in range(lanes):
+        segs = []
+        for s in range(K // seg):
+            ks = list(range(s * seg + l, (s + 1) * seg, lanes))
+            cur = ks[0]
+            for k in ks[1:]:
+                cur = new(cur, k)
+            segs.append(cur)
+        cur = segs[0]
+        for x in segs[1:]:
+            cur = new(cur, x)
+        lane_tot.append(cur)
+    cur = lane_tot[0]
+    for x in lane_tot[1:]:
+        cur = new(cur, x)
+    return merges
+
+
+def gemvx_merges(K: int, lanes: int = 32) -> list[tuple[int, int]]:
+    """cuBLAS gemvx order recovered on the T4 for k_proj (K=1536): lane l sums l, l+lanes, ... sequentially;
+    then shuffle-down tree (lane l += lane l+16, +8, +4, +2, +1); root = lane 0."""
+    return structured_merges(K, lanes, 1, "interleave", "butterfly")
