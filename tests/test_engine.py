@@ -477,6 +477,14 @@ def test_structure_matcher_identifies_gpu_gemv_orders():
     assert not any(h["lanes"] == 16 for h in hits), hits
 
 
+def test_recovered_orders_match_t4_merge_lists():
+    """The generators for the two cuBLAS families reproduce the trees measured on the T4 (evidence/fprev)."""
+    from twoclocks.batched_gemv import canonical, gemv2t_merges, gemvx_merges, load_merges
+    for shape, gen in (("k_proj", gemvx_merges), ("q_proj", gemv2t_merges)):
+        m, mode = load_merges(ROOT / f"evidence/fprev/merges_{shape}.json")
+        assert mode == "post32" and canonical(gen(1536), 1536) == canonical(m, 1536), shape
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

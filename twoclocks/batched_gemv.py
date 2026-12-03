@@ -153,6 +153,8 @@ def structured_merges(K: int, lanes: int, vec: int = 1, layout: str = "interleav
 
 def canonical(merges: list[tuple[int, int]], K: int):
     """Order-insensitive canonical form of a summation tree (children sorted), for comparing trees."""
+    import sys
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * K + 1000))
     memo: dict[int, tuple] = {}
 
     def node(i):
@@ -186,3 +188,38 @@ def match_structure(merges: list[tuple[int, int]], K: int) -> list[dict]:
                     if canonical(structured_merges(K, lanes, vec, layout, tree), K) == target:
                         hits.append(dict(lanes=lanes, vec=vec, layout=layout, tree=tree))
     return hits
+
+
+def gemv2t_merges(K: int, lanes: int = 16, seg: int = 512) -> list[tuple[int, int]]:
+    """cuBLAS gemv2T_kernel_val order recovered on the T4 (evidence/r26_fprev_stage1.md): K split into
+    segments of `seg`; in segment s lane l sums s*seg + l, +lanes, ... (fresh accumulator); per lane the
+    segment sums are added in order ((seg0 + seg1) + seg2 ...); then the lane sums are added sequentially."""
+    assert K % seg == 0 and seg % lanes == 0
+    merges: list[tuple[int, int]] = []
+
+    def new(a, b):
+        merges.append((a, b))
+        return K + len(merges) - 1
+    lane_tot = []
+    for l in range(lanes):
+        segs = []
+        for s in range(K // seg):
+            ks = list(range(s * seg + l, (s + 1) * seg, lanes))
+            cur = ks[0]
+            for k in ks[1:]:
+                cur = new(cur, k)
+            segs.append(cur)
+        cur = segs[0]
+        for x in segs[1:]:
+            cur = new(cur, x)
+        lane_tot.append(cur)
+    cur = lane_tot[0]
+    for x in lane_tot[1:]:
+        cur = new(cur, x)
+    return merges
+
+
+def gemvx_merges(K: int, lanes: int = 32) -> list[tuple[int, int]]:
+    """cuBLAS gemvx order recovered on the T4 for k_proj (K=1536): lane l sums l, l+lanes, ... sequentially;
+    then shuffle-down tree (lane l += lane l+16, +8, +4, +2, +1); root = lane 0."""
+    return structured_merges(K, lanes, 1, "interleave", "butterfly")
