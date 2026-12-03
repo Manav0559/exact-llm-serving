@@ -450,15 +450,19 @@ def test_batched_gemv_replay_matches_reference_order():
             for o in range(N):
                 terms = (X[b].float() * W[o].float()).numpy()
                 assert np.float16(reference_dot(merges, terms)) == y[b, o].numpy(), (b, o)
-        yb = replay(merges, W, X, bias, "after")
+        yb = replay(merges, W, X, bias, "post32")
         for b in range(B):
             for o in range(N):
                 terms = (X[b].float() * W[o].float()).numpy()
                 ref = np.float16(np.float32(reference_dot(merges, terms) + np.float32(bias[o])))
                 assert ref == yb[b, o].numpy(), (b, o)
+        y16 = replay(merges, W, X, bias, "post16")
+        terms = (X[0].float() * W[0].float()).numpy()
+        r16 = np.float16(np.float32(np.float16(reference_dot(merges, terms))) + np.float32(bias[0]))
+        assert r16 == y16[0, 0].numpy()
     m1 = chain_merges(K + 1)
-    yi = replay(m1, W, X, bias, "init")
-    terms = np.concatenate([[np.float32(bias[0])], (X[0].float() * W[0].float()).numpy()])
+    yi = replay(m1, W, X, bias, "leaf")
+    terms = np.concatenate([(X[0].float() * W[0].float()).numpy(), [np.float32(bias[0])]])
     assert np.float16(reference_dot(m1, terms)) == yi[0, 0].numpy()
 
 

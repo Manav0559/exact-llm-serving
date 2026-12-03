@@ -3,9 +3,12 @@ batched-decode study, evidence/r25_exact_batched_decode_plan.md).
 
 The order is given as a merge list over K leaves (term positions 0..K-1): merge m creates node K+m as
 (left + right) in fp32, left operand first; the last node is the dot product. The fp16 x fp16 products are
-exact in fp32, so a GEMV is fully specified by this tree plus where the bias enters:
-  bias_mode "after": y = fp16(tree_sum + float(bias))       (cuBLAS beta*C epilogue style)
-  bias_mode "init" : the bias is an extra first leaf (accumulator initialised with the bias)
+exact in fp32, so a GEMV is fully specified by this tree plus where the bias enters (format agreed with the
+Stage 1 probe, evidence/fprev/merges_<shape>.json):
+  bias_mode "post32": y = fp16(fp32(root) + fp32(bias))
+  bias_mode "post16": y = fp16(fp16(root) + bias)            (half add: fp32 math, one rounding)
+  bias_mode "leaf"  : the bias is an extra leaf with id K (leaves 0..K, new nodes from K+1)
+The final output is always one round-to-nearest-even cast to fp16 (plus the fp16(root) in "post16").
 
 Implementations:
   reference_dot(merges, terms)        numpy, one row: the specification.
@@ -50,15 +53,15 @@ def _levels(merges: tuple[tuple[int, int], ...], K: int):
 
 
 def replay(merges, W: torch.Tensor, X: torch.Tensor, bias: torch.Tensor | None = None,
-           bias_mode: str = "after") -> torch.Tensor:
+           bias_mode: str = "post32") -> torch.Tensor:
     """W: [N, K] fp16, X: [B, K] fp16, bias: [N] fp16 or None. Returns [B, N] fp16 with every row's dot
     product summed in the given order."""
     merges = tuple(tuple(m) for m in merges)
     N, K = W.shape
     B = X.shape[0]
     prod = X.float()[:, None, :] * W.float()[None, :, :]          # [B, N, K], exact
-    if bias is not None and bias_mode == "init":
-        prod = torch.cat([bias.float()[None, :, None].expand(B, N, 1), prod], dim=-1)
+    if bias is not None and bias_mode == "leaf":
+        prod = torch.cat([prod, bias.float()[None, :, None].expand(B, N, 1)], dim=-1)
         K = K + 1
     assert len(merges) == K - 1, f"merge list has {len(merges)} merges, expected {K - 1}"
     nodes = torch.empty((B, N, 2 * K - 1), dtype=torch.float32, device=W.device)
@@ -67,9 +70,20 @@ def replay(merges, W: torch.Tensor, X: torch.Tensor, bias: torch.Tensor | None =
         dst, a, b = dst.to(W.device), a.to(W.device), b.to(W.device)
         nodes[..., dst] = nodes[..., a] + nodes[..., b]
     y = nodes[..., -1]
-    if bias is not None and bias_mode == "after":
+    if bias is not None and bias_mode == "post32":
         y = y + bias.float()[None, :]
+    elif bias is not None and bias_mode == "post16":
+        y = y.to(torch.float16).float() + bias.float()[None, :]
+    elif bias is not None and bias_mode != "leaf":
+        raise ValueError(bias_mode)
     return y.to(torch.float16)
+
+
+def load_merges(path) -> tuple[list[tuple[int, int]], str | None]:
+    """Read evidence/fprev/merges_<shape>.json (written by the Stage 1 probe): returns (merges, bias_mode)."""
+    import json
+    d = json.loads(open(path).read())
+    return [tuple(m) for m in d["merges"]], d.get("bias_mode")
 
 
 def chain_merges(K: int) -> list[tuple[int, int]]:
