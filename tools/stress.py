@@ -175,6 +175,8 @@ def main():
                 guard_ttft=sc["guard_ttft"], wall_s=[round(wb, 1), round(wo, 1)], peak_mib=mo_tr["peak_allocated_mib"],
                 selftest=co.get("fast_selftest"), built=co.get("built_policy"),
                 prefix_reused=co.get("prefix_chunks_reused"), follower_tokens=co.get("follower_tokens"),
+                batched_rounds=co.get("batched_rounds", 0), batched_rows=co.get("batched_rows", 0),
+                executor=co.get("executor"),
                 full_hits=co.get("full_prompt_hits"))), flush=True)
     for pol in pols:
         for fam, xs in (("burst", totals[pol][False]), ("pressure", totals[pol][True])):
