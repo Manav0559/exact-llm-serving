@@ -1,4 +1,4 @@
-# r33: batched-append branch on the T4: exact, B=8 round 81 -> 52 ms (3-4 Dec, same machine as r32): ADOPT
+# r33: batched-append branch on the T4: exact, B=8 round 81 -> 52 ms (3-4 Dec, same machine as r32): exact, faster, PARKED by the pre-registered rule
 
 Code: branch batched-append 16039f4 (per-row K/V + cached-attention appends inside graph segments via a
 pointer-table Triton kernel; eager per-row phase = matmul, softmax, matmul; optional TC_BD_STAGE=1 fp32 AV staging).
@@ -49,8 +49,25 @@ rounds per trace are the same in both builds (one exception: seed 3 trace 2b, 75
 | 9 pressure | 3.411 | 5.615 | 2.806 | 4.225 |
 | **mean score Burst / Pressure** | **18.75 / 20.0** | **18.50 / 20.0** | **20.0 / 20.0** | **20.0 / 20.0** |
 
-## Verdict
-Adopt. Exact everywhere; ratio up on 16 of 19 batching trace runs (geometric mean ~1.25x). The only score difference
-(seed 2 Burst -0.25) is trace 0b, a single-request trace that never batches (run noise). Scores are mostly
-capped at 20 on this machine, so the gain is headroom: it protects the 2x cap on a slower judge CPU and on sparse
-Pressure traces (r32 seeds 12/13 had 1.48x and 1.73x traces under main).
+## Verdict (against the adoption test written in PROCESS_LOG before seed 3 was seen)
+1. Hard gates: PASS (40/40 exact, all guards, fast/batch, no fallback).
+2. Points on batching traces: PASS (every batching trace scores 20 in both builds; the only delta, seed 2 trace 0b,
+   never batches).
+3. Headroom: PASS (Pressure ratios up 10/10; Burst up 7/9, the two downs within the +-25% yardstick).
+4. Fast-CPU judge model: **FAIL**. `tools/diag_traces.py --seeds 1 2 3 --traces 10 --fast 17.5,25.7` with the new
+   `batchedtab:` policy (each build's measured T4 round times per B, plus 4 ms per 1k context per row):
+
+| judge model (base decode,chunk ms) | main final-3dec: burst / pressure | batched-append (+STAGE=1): burst / pressure | gain (avg) |
+|---|---|---|---|
+| Colab-like 37,40 | 19.67 / 20.00 | 19.67 / 20.00 | 0.00 |
+| **fast CPU 32,33 (the rule's machine)** | 19.17 / 19.96 | 19.26 / 20.00 | **+0.05** (needs >= 0.5) |
+| faster 28,30 | 18.53 / 19.39 | 18.73 / 20.00 | +0.41 |
+| faster 25,27 | 17.94 / 17.42 | 18.13 / 19.88 | +1.33 |
+| faster 22,24 | 16.92 / 15.37 | 17.52 / 19.39 | +2.32 |
+
+The gain appears only on judge CPUs much faster than the rule's machine, and the model overstates it there: it keeps
+our engine's costs fixed, but a faster CPU also cuts main's host-bound round time more than batched-append's.
+
+**Decision: keep final-3dec as the shipped build; park batched-append** (branch batched-append 16039f4; staging-default
+variant batch-stage1, CPU 22/22, T4 no-env re-verify in r34). Ready to adopt if the judge machine turns out to have a
+much faster CPU than Colab, or if a later change makes the rule's machine show >= 0.5.
