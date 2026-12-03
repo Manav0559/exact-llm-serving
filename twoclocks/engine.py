@@ -154,8 +154,11 @@ class FastExecutor:
         self.batched = None            # exact batched decode (evidence r25-r29); off unless requested
         if batched:
             from . import triton_gemv
-            from .batched_decode import BatchedDecoder
-            self.batched = BatchedDecoder(self.lean, use_triton=triton_gemv.available(device))
+            from .batched_decode import get_decoder
+            self.batched = get_decoder(self.lean, use_triton=triton_gemv.available(device))
+            self.lean.fused = self.fused
+            self.batched.kv_buf = self.kv_buf
+            self.batched.prepare()            # capture graph segments for B = 2..8 now (warmup)
         if not graph_decode:
             self.g1 = None
         if not graph_chunk:

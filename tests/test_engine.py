@@ -516,6 +516,40 @@ def test_batched_decode_plumbing_exact():
             _SELFTEST.clear()
 
 
+def test_batched_segment_runner_eager_matches_eager_decoder():
+    """BatchedSegmentRunner (eager mode on CPU, the code that is graph-captured on CUDA) gives the same rows as
+    BatchedDecoder.run_eager and as single-request decodes."""
+    from twoclocks.engine import FastExecutor, Req
+    from twoclocks.model import chunk_spans, new_cache
+    model = tiny_model(111)
+    rng = random.Random(112)
+    single = FastExecutor(model, "cpu", runner_mode="eager")
+    bat = FastExecutor(model, "cpu", runner_mode="eager", batched=True)
+    for B in (2, 3, 5):
+        prompts = [[rng.randrange(512) for _ in range(rng.choice([1, 7, 128, 200]))] for _ in range(B)]
+        A, C = [], []
+        for p in prompts:
+            for lst, ex in ((A, single), (C, bat)):
+                r = Req("x", p, 9, 0)
+                r.cache = new_cache(model)
+                spans = chunk_spans(len(p))
+                for j, (s, e) in enumerate(spans):
+                    t = ex.run(r, p[s:e], final=(j == len(spans) - 1))
+                lst.append(r)
+        toks = [rng.randrange(512) for _ in range(B)]
+        runner = bat.batched.runner(B, eager=True)
+        for step in range(4):
+            rows = []
+            for i, r in enumerate(A):
+                single.run(r, [toks[i]])
+                rows.append(single.last_logits[0, -1].clone())
+            bat.lean.fused, bat.batched.kv_buf = bat.fused, bat.kv_buf
+            am, logits = runner.run([r.cache for r in C], toks)
+            for i in range(B):
+                assert torch.equal(rows[i], logits[i]), (B, step, i)
+            toks = [int(torch.argmax(x)) for x in rows]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

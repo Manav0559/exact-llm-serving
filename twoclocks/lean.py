@@ -43,7 +43,7 @@ def math_sdpa_available() -> bool:
     return f is not None and not f()
 
 
-def cached_decode_attention(lay, q, k, v, scaling: float, groups: int):
+def cached_decode_attention(lay, q, k, v, scaling: float, groups: int, qf=None):
     """Decode attention (q length 1, no mask, enable_gqa) computed exactly as PyTorch's math SDPA backend
     (aten _scaled_dot_product_attention_math, torch 2.12), with its whole-cache elementwise work cached.
 
@@ -82,7 +82,8 @@ def cached_decode_attention(lay, q, k, v, scaling: float, groups: int):
         kr.mul_(sf)
         vx[0, :, S - 1, :].view(nkv, groups, hd).copy_(v[0, :, S - 1, :].view(nkv, 1, hd).expand(nkv, groups, hd))
         st[2] = S
-    qf = q.float() * sf
+    if qf is None:                                            # q.float() * sf (elementwise; may be precomputed)
+        qf = q.float() * sf
     attn = torch.matmul(qf, kx[:, :, :S].transpose(-2, -1))
     attn = torch._safe_softmax(attn, -1)
     return torch.matmul(attn, vx[:, :, :S]).to(q.dtype)
