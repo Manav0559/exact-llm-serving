@@ -12,6 +12,8 @@ The final logits are [B, V]; argmax per row (lowest index wins a tie, as in the 
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -162,7 +164,11 @@ class BatchedSegmentRunner:
         v = self.d._lin(x, wv, bv, "v_proj")
         qr = l._apply_rope(q.view(B, l.nh, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
         kr = l._apply_rope(k.view(B, l.nkv, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
-        return qr, kr, v.view(B, 1, l.nkv, l.hd).transpose(1, 2)
+        # per-row inputs of the eager attention phase, prepared inside the graph (elementwise / copies only):
+        qf = qr.float() * math.sqrt(l.scaling)          # math-SDPA's q.float() * sqrt(scale), all rows at once
+        k_rows = kr[0].transpose(0, 1).contiguous()     # [B, KVH, hd]; row b = request b's new key
+        v_rows = v.view(B, l.nkv, l.hd).contiguous()    # [B, KVH, hd]
+        return (qr, qf), k_rows, v_rows
 
     def _post(self, i, h_res, O):
         l, B, D = self.l, self.B, self.D
@@ -217,14 +223,15 @@ class BatchedSegmentRunner:
         l, B, D = self.l, self.B, self.D
         self.ids.copy_(torch.tensor(toks, dtype=torch.long).view(B, 1))
         self.pos.copy_(torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long).view(B, 1))
+        KVH, hd = l.nkv, l.hd
         for li in range(self.n):
             self._replay(li)
-            qr, kr, vv = self.q[li], self.k[li], self.v[li]
+            (qr, qf), k_rows, v_rows = self.q[li], self.k[li], self.v[li]
             for b, cache in enumerate(caches):
                 lay = cache.layers[li]
                 qb = qr[:, :, b:b + 1, :]
-                kb = kr[:, :, b:b + 1, :].contiguous()
-                vb = vv[b:b + 1].contiguous()
+                kb = k_rows[b].view(1, KVH, 1, hd)               # contiguous rows: no per-request copy
+                vb = v_rows[b].view(1, KVH, 1, hd)
                 if self.d.kv_buf:
                     kf, vf = append_kv(lay, kb, vb)
                 else:
@@ -232,7 +239,7 @@ class BatchedSegmentRunner:
                     lay.values = torch.cat([lay.values, vb], dim=-2)
                     kf, vf = lay.keys, lay.values
                 if l.dec_attn:
-                    o = cached_decode_attention(lay, qb, kf, vf, l.scaling, l.groups)
+                    o = cached_decode_attention(lay, qb, kf, vf, l.scaling, l.groups, qf=qf[:, :, b:b + 1, :])
                 else:
                     o = F.scaled_dot_product_attention(qb, kf, vf, attn_mask=None, dropout_p=0.0, scale=l.scaling,
                                                        is_causal=False, enable_gqa=True)
