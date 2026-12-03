@@ -185,7 +185,66 @@ def kernel_guard(shape, run):
     return ok
 
 
-def probe_gpu(shape: str, subset: int, out_dir: Path, rows: int, seed: int = 0):
+def hyp_merges(spec: str, K: int):
+    """Merge list (leaves 0..K-1, new nodes K, K+1, ...) of a structure hypothesis (evidence r26):
+      gemvx:L        L lanes; lane l chains l, l+L, ... sequentially; then shuffle-down: lane l += lane l+L/2, ..., +1
+      gemv2T:L:S     L lanes; K in segments of S; in each segment lane l chains seg+l, +L, ... (fresh accumulator);
+                     per lane (seg0 + seg1) + seg2 + ...; then lane sums added in order ((l0 + l1) + l2) + ..."""
+    kind, *p = spec.split(":")
+    p = [int(v) for v in p]
+    merges = []
+
+    def add(a, b):
+        merges.append((a, b))
+        return K + len(merges) - 1
+
+    def chain(idx):
+        acc = idx[0]
+        for i in idx[1:]:
+            acc = add(acc, i)
+        return acc
+    if kind == "gemvx":
+        L = p[0]
+        lane = [chain(list(range(l, K, L))) for l in range(L)]
+        off = L // 2
+        while off:
+            for l in range(off):
+                lane[l] = add(lane[l], lane[l + off])
+            off //= 2
+    elif kind == "gemv2T":
+        L, S = p
+        per = []
+        for l in range(L):
+            segs = [chain(list(range(s + l, min(s + S, K), L))) for s in range(0, K, S)]
+            acc = segs[0]
+            for x in segs[1:]:
+                acc = add(acc, x)
+            per.append(acc)
+        acc = per[0]
+        for x in per[1:]:
+            acc = add(acc, x)
+    else:
+        raise ValueError(spec)
+    assert len(merges) == K - 1
+    return merges
+
+
+def restricted_lca(merges, K: int, n: int) -> np.ndarray:
+    """LCA sizes counted over the probed leaves 0..n-1 only (what a window probe measures)."""
+    lca = np.zeros((n, n), dtype=np.int64)
+    probed = {i: (np.array([i]) if i < n else np.array([], dtype=int)) for i in range(K)}
+    for m, (a, b) in enumerate(merges):
+        pa, pb = probed[a], probed[b]
+        if len(pa) and len(pb):
+            s = len(pa) + len(pb)
+            lca[np.ix_(pa, pb)] = s
+            lca[np.ix_(pb, pa)] = s
+        probed[K + m] = np.concatenate([pa, pb])
+        del probed[a], probed[b]
+    return lca
+
+
+def probe_gpu(shape: str, subset: int, out_dir: Path, rows: int, seed: int = 0, hyp: str | None = None):
     import hashlib
     import zlib
     import torch
@@ -262,8 +321,18 @@ def probe_gpu(shape: str, subset: int, out_dir: Path, rows: int, seed: int = 0):
     else:
         merges, inconsistent = build_merges(lca)
     emit("tree", shape=shape, merges=len(merges), inconsistent=inconsistent, bias_inside=bias_inside)
-    if n < K:
-        emit("note", shape=shape, msg="subset probe: validation skipped (needs the full K)")
+    if hyp:
+        hm = hyp_merges(hyp, K)
+        hl = restricted_lca(hm, K, n)
+        diffs = int((hl[iu, ju] != lca[iu, ju]).sum())
+        emit("hyp", shape=shape, hyp=hyp, probed=n, lca_pair_diffs=diffs)
+        if n < K:
+            if diffs or bias_inside:
+                emit("note", shape=shape, msg="hypothesis does not match the probed window: no validation")
+                return merges
+            merges = hm               # validate the full-K hypothesis (window agrees)
+    if n < K and not hyp:
+        emit("note", shape=shape, msg="subset probe: validation skipped (needs the full K; pass --hyp)")
         return merges
     # validation: replay the tree in fp32 on the GPU vs F.linear, bit for bit after the fp16 cast
     g = torch.Generator(device=dev).manual_seed(seed)
@@ -272,7 +341,7 @@ def probe_gpu(shape: str, subset: int, out_dir: Path, rows: int, seed: int = 0):
     calls = max(1, rows // N)
     with torch.inference_mode():
         while done < calls:
-            nb = min(16, calls - done)
+            nb = max(1, min(16, int(4e7 // (N * K)), calls - done))   # bound the [rows, 2K] fp32 replay buffer
             ws = 10 ** (torch.rand((nb, N, 1), generator=g, device=dev) * 2 - 2.5)
             W = (torch.randn((nb, N, K), generator=g, device=dev) * ws).half()
             xs = 10 ** (torch.rand((nb, 1), generator=g, device=dev) * 2 - 1)
@@ -322,11 +391,12 @@ def main():
     ap.add_argument("--subset", type=int, default=2048, help="positions probed (<= 2048; full K when K <= 2048)")
     ap.add_argument("--rows", type=int, default=1_000_000, help="validation dot products (full-K probes only)")
     ap.add_argument("--out", type=Path, default=Path("results/fprev"))
+    ap.add_argument("--hyp", default=None, help="structure hypothesis, e.g. gemvx:32 or gemv2T:16:512 (see hyp_merges)")
     a = ap.parse_args()
     if a.selftest:
         selftest()
         return
-    probe_gpu(a.shape, a.subset, a.out, a.rows)
+    probe_gpu(a.shape, a.subset, a.out, a.rows, hyp=a.hyp)
 
 
 if __name__ == "__main__":
