@@ -18,6 +18,16 @@ import torch.nn.functional as F
 from .lean import append_kv, cached_decode_attention
 
 LIN_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+_DECODERS: dict = {}
+
+
+def get_decoder(lean, use_triton: bool) -> "BatchedDecoder":
+    """One decoder (and its captured graph segments) per process and model, reused by every fresh engine.
+    It holds only weight views and static buffers; request state lives in each request's cache."""
+    key = (id(lean), use_triton)
+    if key not in _DECODERS:
+        _DECODERS[key] = BatchedDecoder(lean, use_triton)
+    return _DECODERS[key]
 
 
 class BatchedDecoder:
@@ -28,6 +38,8 @@ class BatchedDecoder:
             from .triton_gemv import QWEN_DECODE_FAMILY, batched_linear
             self._bl, self._fam = batched_linear, QWEN_DECODE_FAMILY
         self.kv_buf = False                      # set by FastExecutor (same switch as the graph runners)
+        self.runners: dict = {}                  # (B, fused) -> BatchedSegmentRunner (graph segments per B)
+        self.graphs = use_triton                 # CUDA graphs for the batched segments (CUDA only)
 
     def _lin(self, x2d: torch.Tensor, W: torch.Tensor, b: torch.Tensor | None, name: str) -> torch.Tensor:
         """x2d: [B, K] -> [B, N], each row equal to F.linear on that row alone (M=1)."""
@@ -40,9 +52,28 @@ class BatchedDecoder:
     def _rms_rows(self, h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return torch.cat([self.l._rms(h[i:i + 1], w) for i in range(h.shape[0])])
 
+    def runner(self, B: int, eager: bool = False) -> "BatchedSegmentRunner":
+        key = (B, self.l.fused, eager)
+        if key not in self.runners:
+            self.runners[key] = BatchedSegmentRunner(self, B, self.l.fused, eager=eager)
+        return self.runners[key]
+
+    def prepare(self, max_b: int = 8, min_b: int = 2):
+        """Capture the batched graph segments for every B up front (warmup), never inside a timed replay."""
+        if self.graphs:
+            for B in range(min_b, max_b + 1):
+                self.runner(B)
+
     @torch.inference_mode()
     def run(self, caches: list, toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance B single-request caches by one token each. Returns (argmax [B] device tensor, logits [B, V])."""
+        if self.graphs:
+            am, logits = self.runner(len(caches)).run(caches, toks)
+            return am.clone(), logits
+        return self.run_eager(caches, toks)
+
+    @torch.inference_mode()
+    def run_eager(self, caches: list, toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         l = self.l
         B = len(caches)
         dev = l.embed.device
@@ -89,3 +120,119 @@ class BatchedDecoder:
         x = self._rms_rows(h, l.norm_w).view(B, D)
         logits = self._lin(x, l.lm_head, None, "lm_head")             # [B, V]
         return torch.argmax(logits, dim=-1), logits
+
+
+class BatchedSegmentRunner:
+    """The batched decode forward for a fixed B, with everything except attention captured as CUDA-graph
+    segments (as graphs.SegmentRunner does for single requests). Segment i: layer i-1's o_proj + residual +
+    norm + MLP + residual, then layer i's norms + q/k/v + RoPE, all batched over B rows (per-row RMSNorm
+    inside the graph). Between segments, per request and eager: KV append + decode attention (lengths
+    differ per request, so this part stays outside the graphs). Same ops as BatchedDecoder.run, so the
+    same bit-identity argument holds; checked against single decodes by the warmup self-test."""
+
+    def __init__(self, dec: BatchedDecoder, B: int, fused: frozenset, eager: bool = False):
+        l = dec.l
+        self.d, self.l, self.B, self.fused, self.eager = dec, l, B, fused, eager
+        dev = l.embed.device
+        self.n = len(l.layers)
+        D = l.nh * l.hd
+        self.D = D
+        self.ids = torch.zeros(B, 1, dtype=torch.long, device=dev)
+        self.pos = torch.zeros(B, 1, dtype=torch.long, device=dev)
+        self.attn_in = [torch.zeros(B, D, dtype=l.dtype, device=dev) for _ in range(self.n)]
+        self.q, self.k, self.v, self.h = [None] * self.n, [None] * self.n, [None] * self.n, [None] * self.n
+        self.logits = self.argmax = None
+        self.graphs = []
+        if not eager:
+            self.pool = torch.cuda.graph_pool_handle()
+            self._capture()
+
+    def _rms_rows(self, h, w):
+        return torch.cat([self.l._rms(h[i:i + 1], w, self.fused) for i in range(self.B)])
+
+    def _pre(self, i, h):
+        l, B = self.l, self.B
+        ln1, wq, bq, wk, bk, wv, bv = l.layers[i][:7]
+        x = self._rms_rows(h, ln1).view(B, self.D)
+        q = self.d._lin(x, wq, bq, "q_proj")
+        k = self.d._lin(x, wk, bk, "k_proj")
+        v = self.d._lin(x, wv, bv, "v_proj")
+        qr = l._apply_rope(q.view(B, l.nh, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
+        kr = l._apply_rope(k.view(B, l.nkv, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
+        return qr, kr, v.view(B, 1, l.nkv, l.hd).transpose(1, 2)
+
+    def _post(self, i, h_res, O):
+        l, B, D = self.l, self.B, self.D
+        wo, ln2, wg, wu, wd = l.layers[i][7:]
+        h = h_res + self.d._lin(O, wo, None, "o_proj").view(B, 1, D)
+        x = self._rms_rows(h, ln2).view(B, D)
+        a = l._act(self.d._lin(x, wg, None, "gate_proj"), self.d._lin(x, wu, None, "up_proj"), self.fused)
+        return h + self.d._lin(a, wd, None, "down_proj").view(B, 1, D)
+
+    def _seg(self, i):
+        l, B, n = self.l, self.B, self.n
+        if i == 0:
+            h = F.embedding(self.ids, l.embed)
+            cos, sin = l._rope(self.pos)
+            self.cos4, self.sin4 = cos.view(1, 1, B, l.hd), sin.view(1, 1, B, l.hd)
+            self.h[0] = h
+            self.q[0], self.k[0], self.v[0] = self._pre(0, h)
+        elif i < n:
+            h = self._post(i - 1, self.h[i - 1], self.attn_in[i - 1])
+            self.h[i] = h
+            self.q[i], self.k[i], self.v[i] = self._pre(i, h)
+        else:
+            h = self._post(n - 1, self.h[n - 1], self.attn_in[n - 1])
+            x = self._rms_rows(h, l.norm_w).view(B, self.D)
+            self.logits = self.d._lin(x, l.lm_head, None, "lm_head")
+            self.argmax = torch.argmax(self.logits, dim=-1)
+
+    @torch.inference_mode()
+    def _capture(self):
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                for i in range(self.n + 1):
+                    self._seg(i)
+        torch.cuda.current_stream().wait_stream(s)
+        for i in range(self.n + 1):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self.pool):
+                self._seg(i)
+            self.graphs.append(g)
+        torch.cuda.synchronize()
+
+    def _replay(self, i):
+        if self.eager:
+            self._seg(i)
+        else:
+            self.graphs[i].replay()
+
+    @torch.inference_mode()
+    def run(self, caches: list, toks: list[int]):
+        l, B, D = self.l, self.B, self.D
+        self.ids.copy_(torch.tensor(toks, dtype=torch.long).view(B, 1))
+        self.pos.copy_(torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long).view(B, 1))
+        for li in range(self.n):
+            self._replay(li)
+            qr, kr, vv = self.q[li], self.k[li], self.v[li]
+            for b, cache in enumerate(caches):
+                lay = cache.layers[li]
+                qb = qr[:, :, b:b + 1, :]
+                kb = kr[:, :, b:b + 1, :].contiguous()
+                vb = vv[b:b + 1].contiguous()
+                if self.d.kv_buf:
+                    kf, vf = append_kv(lay, kb, vb)
+                else:
+                    lay.keys = torch.cat([lay.keys, kb], dim=-2)
+                    lay.values = torch.cat([lay.values, vb], dim=-2)
+                    kf, vf = lay.keys, lay.values
+                if l.dec_attn:
+                    o = cached_decode_attention(lay, qb, kf, vf, l.scaling, l.groups)
+                else:
+                    o = F.scaled_dot_product_attention(qb, kf, vf, attn_mask=None, dropout_p=0.0, scale=l.scaling,
+                                                       is_causal=False, enable_gqa=True)
+                self.attn_in[li][b].copy_(o.transpose(1, 2).reshape(D))
+        self._replay(self.n)
+        return self.argmax, self.logits
