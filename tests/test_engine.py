@@ -466,6 +466,17 @@ def test_batched_gemv_replay_matches_reference_order():
     assert np.float16(reference_dot(m1, terms)) == yi[0, 0].numpy()
 
 
+def test_structure_matcher_identifies_gpu_gemv_orders():
+    """match_structure recognises a lanes x chain + butterfly order from its merge list (any operand order)."""
+    from twoclocks.batched_gemv import match_structure, structured_merges
+    K = 96
+    m = structured_merges(K, lanes=8, vec=4, layout="interleave", tree="butterfly")
+    swapped = [(b, a) for a, b in m]
+    hits = match_structure(swapped, K)
+    assert dict(lanes=8, vec=4, layout="interleave", tree="butterfly") in hits, hits
+    assert not any(h["lanes"] == 16 for h in hits), hits
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
