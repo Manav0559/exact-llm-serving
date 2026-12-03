@@ -120,6 +120,8 @@ def main():
     ap.add_argument("--traces", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--skip", type=int, default=0, help="generate but do not run the first N traces")
+    ap.add_argument("--only", default="", help="comma list of trace indices to run (others generated, skipped)")
+    ap.add_argument("--gaps", action="store_true", help="TCGAP line: both metrics + top token gaps of ours")
     ap.add_argument("--cpu-tiny", action="store_true")
     ap.add_argument("--policies", default="round",
                     help="comma list of optimized policies to compare on the same traces, e.g. "
@@ -142,7 +144,7 @@ def main():
     for t in range(a.traces):
         pressure = t % 2 == 1
         reqs = make_trace(rng, pools, pressure)
-        if t < a.skip:
+        if t < a.skip or (a.only and t not in {int(x) for x in a.only.split(",")}):
             continue
         oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device=device) for r in reqs}
         steady = {r["request_id"] for r in reqs if r.get("steady")} if pressure else set()
@@ -178,6 +180,17 @@ def main():
                 batched_rounds=co.get("batched_rounds", 0), batched_rows=co.get("batched_rows", 0),
                 executor=co.get("executor"),
                 full_hits=co.get("full_prompt_hits"))), flush=True)
+            if a.gaps:
+                def top_gaps(tr, k=5):
+                    g = []
+                    for rid, cm in tr["commit_ms"].items():
+                        if pressure and rid not in steady:
+                            continue
+                        g += [(round(cm[j] - cm[j - 1], 1), round(cm[j - 1], 1), rid, j) for j in range(1, len(cm))]
+                    return sorted(g, reverse=True)[:k]
+                keep = lambda m: {k: v for k, v in m.items() if isinstance(v, (int, float))}  # noqa: E731
+                print("TCGAP", json.dumps(dict(trace=t, base=keep(mb), opt=keep(mo), top_opt=top_gaps(mo_tr),
+                                               top_base=top_gaps(mb_tr, 3))), flush=True)
     for pol in pols:
         for fam, xs in (("burst", totals[pol][False]), ("pressure", totals[pol][True])):
             if xs:
