@@ -3,7 +3,7 @@
 One line per experiment: what was tested, the key measured number, and the decision. All GPU runs used a
 Tesla T4 (Colab for r1-r6, Kaggle from r7 onward) with torch 2.12.0+cu126 and transformers 5.15.1.
 Kaggle runs are development measurements; the official practice numbers come from a Colab run of the
-ship commit (tag `final-2dec-b`).
+ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
 
 ## Exactness (what keeps every token identical)
 
@@ -14,6 +14,7 @@ ship commit (tag `final-2dec-b`).
 | `r20_logits.md` | Token flips between conventions, 300 prompts x 64 tokens | 0 differing sequences | default "all"; negligible risk |
 | `r22_robust.md` | Six adversarial traces at the envelope limits + 20 stress traces | all exact, guards pass, peak 6.9 GB, max 30 s | engine robust |
 | `r19_ship.md` | Ship commit: partial graphs (124 cases), practice, stress seeds 5-6 | all exact | engine frozen |
+| `r32_final_reverify_batch_default.md` | Ship `final-3dec` defaults on a fresh T4: batched check, first_hit (sparse + dense, 90 batched rounds), practice x3, stress seeds 12-13 | all exact, every guard passes, selftest ok on fast/batch; seeds Burst 20.0 / 19.87, Pressure 19.45 / 18.95 | ship |
 
 ## Speed mechanisms (adopted)
 
@@ -29,7 +30,7 @@ ship commit (tag `final-2dec-b`).
 | `r15_kvbuf.md` | In-place KV append | decode -1.1% | adopted |
 | `r16_final_confirmation.md` | Final engine vs before 2 Dec, stress seeds 3-4 | ~19.6 / ~19.5 vs ~16.8 / ~16.1 (Colab-like CPU VM) | confirmed |
 
-| `r25`-`r31` (below) | Exact batched decode (`TC_BATCH=3`) | round 1.3-1.9x faster than B singles (B=3-8), bit-exact; stress Burst +0.55 (seed 2), Pressure +1.17 (seed 3), every trace exact | adopted 3 Dec (T4 re-verify of the new default pending) |
+| `r25`-`r32` (below) | Exact batched decode (`TC_BATCH=3`) | round 1.26-1.75x faster than B singles (B=3-8), bit-exact; stress Burst +0.55 (seed 2), Pressure +1.17 (seed 3); practice ~3.5x Burst / ~3.2x Pressure (was ~1.9-2.1x / ~1.8-2.4x) | adopted; ship tag `final-3dec` |
 
 ## Evaluated and rejected
 
