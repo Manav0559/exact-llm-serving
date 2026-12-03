@@ -17,7 +17,83 @@ import math
 import torch
 import torch.nn.functional as F
 
+from . import lean as _lean
 from .lean import append_kv, cached_decode_attention
+
+try:
+    import triton
+    import triton.language as tl
+    HAVE_TRITON = True
+except Exception:
+    HAVE_TRITON = False
+
+if HAVE_TRITON:
+    @triton.jit
+    def _append_rows_kernel(tab_ptr, k_ptr, v_ptr, kx_ptr, vx_ptr, KVH: tl.constexpr, G: tl.constexpr,
+                            HD: tl.constexpr):
+        # program (b, h): request b, KV head h. tab[b] = 4 row pointers (already offset to this step's position
+        # in the request's fp16 K/V buffers and fp32 expanded K*sf / V buffers) + 4 head strides (elements).
+        # Pure loads/stores: the values written are the inputs' bits.
+        b = tl.program_id(0)
+        h = tl.program_id(1)
+        base = tab_ptr + b * 8
+        d = tl.arange(0, HD)
+        src = (b * KVH + h) * HD + d
+        kb = tl.load(base + 0).to(tl.pointer_type(tl.float16))
+        vb = tl.load(base + 1).to(tl.pointer_type(tl.float16))
+        kx = tl.load(base + 2).to(tl.pointer_type(tl.float32))
+        vx = tl.load(base + 3).to(tl.pointer_type(tl.float32))
+        hkb = tl.load(base + 4)
+        hvb = tl.load(base + 5)
+        hkx = tl.load(base + 6)
+        hvx = tl.load(base + 7)
+        tl.store(kb + h * hkb + d, tl.load(k_ptr + src))
+        tl.store(vb + h * hvb + d, tl.load(v_ptr + src))
+        kxv = tl.load(kx_ptr + src)
+        vxv = tl.load(vx_ptr + src)
+        for g in tl.static_range(G):                      # query head h*G + g reads KV head h (repeat_interleave)
+            tl.store(kx + (h * G + g) * hkx + d, kxv)
+            tl.store(vx + (h * G + g) * hvx + d, vxv)
+
+
+def reserve_rows(lay, S0: int, groups: int, sf: float):
+    """Make the request's per-layer buffers ready for one appended row at position S0, with the same ownership
+    and growth rules as lean.append_kv (fp16 K/V buffer) and lean.cached_decode_attention (fp32 expanded
+    K*sf / V buffers). Copies existing rows only (reallocation or rebuild). Returns (kv_state, dec_state);
+    finish_rows() publishes the new length after the row is written."""
+    S = S0 + 1
+    st = getattr(lay, "_tc_kv", None)
+    if (st is None or st[2] != S0 or st[0].shape[2] < S or lay.keys.data_ptr() != st[0].data_ptr()
+            or lay.values.data_ptr() != st[1].data_ptr()):
+        b, h, _, d = lay.keys.shape
+        kb = torch.empty(b, h, S + _lean.KV_GROW, d, dtype=lay.keys.dtype, device=lay.keys.device)
+        vb = torch.empty(b, h, S + _lean.KV_GROW, d, dtype=lay.values.dtype, device=lay.values.device)
+        kb[:, :, :S0].copy_(lay.keys)
+        vb[:, :, :S0].copy_(lay.values)
+        st = [kb, vb, S0]
+        lay._tc_kv = st
+    dt = getattr(lay, "_tc_dec", None)
+    if dt is None or dt[2] != S0 or dt[0].shape[2] < S:
+        nkv, hd = lay.keys.shape[1], lay.keys.shape[-1]
+        cap = S + _lean.DEC_ATTN_GROW
+        kx = torch.empty(1, nkv * groups, cap, hd, dtype=torch.float32, device=lay.keys.device)
+        vx = torch.empty(1, nkv * groups, cap, hd, dtype=torch.float32, device=lay.keys.device)
+        if dt is not None and dt[2] == S0:                    # grow: copy the rows already built
+            kx[:, :, :S0].copy_(dt[0][:, :, :S0])
+            vx[:, :, :S0].copy_(dt[1][:, :, :S0])
+        else:                                                 # (re)build from the fp16 cache (S0 rows)
+            kx[:, :, :S0].copy_(lay.keys.float().repeat_interleave(groups, dim=-3) * sf)
+            vx[:, :, :S0].copy_(lay.values.float().repeat_interleave(groups, dim=-3))
+        dt = [kx, vx, S0]
+        lay._tc_dec = dt
+    return st, dt
+
+
+def finish_rows(lay, st, dt, S: int):
+    st[2] = S
+    dt[2] = S
+    lay.keys = st[0][:, :, :S]
+    lay.values = st[1][:, :, :S]
 
 LIN_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 _DECODERS: dict = {}
@@ -148,9 +224,27 @@ class BatchedSegmentRunner:
         self.q, self.k, self.v, self.h = [None] * self.n, [None] * self.n, [None] * self.n, [None] * self.n
         self.logits = self.argmax = None
         self.graphs = []
+        # Row appends inside the graph (fast path: cached decode attention + KV buffers): a per-layer table of
+        # destination row pointers, refreshed once per round; idle rounds point it at scratch buffers.
+        self.kernel = dec.use_triton and HAVE_TRITON and str(dev).startswith("cuda")
+        self.tab = torch.zeros(self.n, B, 8, dtype=torch.long, device=dev)
+        self.scr16 = torch.zeros(l.nkv * l.hd, dtype=l.dtype, device=dev)
+        self.scr32 = torch.zeros(l.nh * l.hd, dtype=torch.float32, device=dev)
+        hd = l.hd
+        self.scratch_row = [self.scr16.data_ptr(), self.scr16.data_ptr(), self.scr32.data_ptr(),
+                            self.scr32.data_ptr(), hd, hd, hd, hd]
+        self.tab.copy_(torch.tensor(self.scratch_row * (self.n * B), dtype=torch.long).view(self.n, B, 8))
+        self.cpu_rows = None                     # CPU reference: [(layer, row, kv_state, dec_state, S0)]
+        # AV output written by matmul(out=) into an fp32 staging buffer; the fp16 cast happens in the graph
+        import os
+        self.stage = os.environ.get("TC_BD_STAGE", "0") == "1"
+        self.stage_buf = [torch.zeros(B, l.nh, 1, hd, dtype=torch.float32, device=dev) for _ in range(self.n)]
         if not eager:
             self.pool = torch.cuda.graph_pool_handle()
             self._capture()
+            self.qf_rows = [[self.q[i][1][:, :, b:b + 1, :] for b in range(B)] for i in range(self.n)]
+            self.out_rows = [[self.attn_in[i][b] for b in range(B)] for i in range(self.n)]
+            self.stage_rows = [[self.stage_buf[i][b:b + 1] for b in range(B)] for i in range(self.n)]
 
     def _rms_rows(self, h, w):
         return torch.cat([self.l._rms(h[i:i + 1], w, self.fused) for i in range(self.B)])
@@ -165,10 +259,29 @@ class BatchedSegmentRunner:
         qr = l._apply_rope(q.view(B, l.nh, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
         kr = l._apply_rope(k.view(B, l.nkv, l.hd).permute(1, 0, 2).unsqueeze(0), self.cos4, self.sin4, self.fused)
         # per-row inputs of the eager attention phase, prepared inside the graph (elementwise / copies only):
-        qf = qr.float() * math.sqrt(l.scaling)          # math-SDPA's q.float() * sqrt(scale), all rows at once
+        sf = math.sqrt(l.scaling)
+        qf = qr.float() * sf                            # math-SDPA's q.float() * sqrt(scale), all rows at once
         k_rows = kr[0].transpose(0, 1).contiguous()     # [B, KVH, hd]; row b = request b's new key
         v_rows = v.view(B, l.nkv, l.hd).contiguous()    # [B, KVH, hd]
+        kx_rows = k_rows.float() * sf                   # cached_decode_attention's new row: fp32(k) * sf
+        vx_rows = v_rows.float()
+        self._append(i, k_rows, v_rows, kx_rows, vx_rows)
         return (qr, qf), k_rows, v_rows
+
+    def _append(self, i, k_rows, v_rows, kx_rows, vx_rows):
+        l = self.l
+        if self.kernel:
+            _append_rows_kernel[(self.B, l.nkv)](self.tab[i], k_rows, v_rows, kx_rows, vx_rows, KVH=l.nkv,
+                                                 G=l.groups, HD=l.hd)
+        elif self.cpu_rows is not None:                  # CPU reference of the kernel (same index math)
+            G, hd = l.groups, l.hd
+            for li, b, st, dt, S0 in self.cpu_rows:
+                if li != i:
+                    continue
+                st[0][0, :, S0].copy_(k_rows[b])
+                st[1][0, :, S0].copy_(v_rows[b])
+                dt[0][0, :, S0].view(l.nkv, G, hd).copy_(kx_rows[b].view(l.nkv, 1, hd).expand(l.nkv, G, hd))
+                dt[1][0, :, S0].view(l.nkv, G, hd).copy_(vx_rows[b].view(l.nkv, 1, hd).expand(l.nkv, G, hd))
 
     def _post(self, i, h_res, O):
         l, B, D = self.l, self.B, self.D
@@ -187,14 +300,19 @@ class BatchedSegmentRunner:
             self.h[0] = h
             self.q[0], self.k[0], self.v[0] = self._pre(0, h)
         elif i < n:
-            h = self._post(i - 1, self.h[i - 1], self.attn_in[i - 1])
+            h = self._post(i - 1, self.h[i - 1], self._attn_out(i - 1))
             self.h[i] = h
             self.q[i], self.k[i], self.v[i] = self._pre(i, h)
         else:
-            h = self._post(n - 1, self.h[n - 1], self.attn_in[n - 1])
+            h = self._post(n - 1, self.h[n - 1], self._attn_out(n - 1))
             x = self._rms_rows(h, l.norm_w).view(B, self.D)
             self.logits = self.d._lin(x, l.lm_head, None, "lm_head")
             self.argmax = torch.argmax(self.logits, dim=-1)
+
+    def _attn_out(self, i):
+        if self.stage:                                   # fp32 AV output -> fp16 (the .to(q.dtype) of the eager path)
+            return self.stage_buf[i].to(self.l.dtype).view(self.B, self.D)
+        return self.attn_in[i]
 
     @torch.inference_mode()
     def _capture(self):
@@ -222,7 +340,11 @@ class BatchedSegmentRunner:
     def run(self, caches: list, toks: list[int]):
         l, B, D = self.l, self.B, self.D
         self.ids.copy_(torch.tensor(toks, dtype=torch.long).view(B, 1))
-        self.pos.copy_(torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long).view(B, 1))
+        S0s = [c.get_seq_length() for c in caches]
+        self.pos.copy_(torch.tensor(S0s, dtype=torch.long).view(B, 1))
+        if l.dec_attn and self.d.kv_buf:
+            return self._run_fast(caches, S0s)
+        self.cpu_rows = None
         KVH, hd = l.nkv, l.hd
         for li in range(self.n):
             self._replay(li)
@@ -243,6 +365,68 @@ class BatchedSegmentRunner:
                 else:
                     o = F.scaled_dot_product_attention(qb, kf, vf, attn_mask=None, dropout_p=0.0, scale=l.scaling,
                                                        is_causal=False, enable_gqa=True)
-                self.attn_in[li][b].copy_(o.transpose(1, 2).reshape(D))
+                if self.stage:
+                    self.stage_buf[li][b].copy_(o.transpose(1, 2).reshape(l.nh, 1, hd))
+                else:
+                    self.attn_in[li][b].copy_(o.transpose(1, 2).reshape(D))
         self._replay(self.n)
         return self.argmax, self.logits
+
+    def _run_fast(self, caches: list, S0s: list[int]):
+        """Cached decode attention + KV buffers: buffers are reserved once per round (Python, no kernels unless a
+        buffer grows), the new rows are written by the graph segments (one kernel per layer), and the eager phase
+        per request is only attention's two matmuls and softmax, as in cached_decode_attention."""
+        l, B, n, hd = self.l, self.B, self.n, self.l.hd
+        sf = math.sqrt(l.scaling)
+        groups, dtype = l.groups, l.dtype
+        res = []
+        tab = []
+        for li in range(n):
+            row = []
+            for b, cache in enumerate(caches):
+                S0 = S0s[b]
+                st, dt = reserve_rows(cache.layers[li], S0, groups, sf)
+                row.append((st, dt))
+                kb, vb, kx, vx = st[0], st[1], dt[0], dt[1]
+                tab += [kb.data_ptr() + S0 * hd * kb.element_size(), vb.data_ptr() + S0 * hd * vb.element_size(),
+                        kx.data_ptr() + S0 * hd * 4, vx.data_ptr() + S0 * hd * 4,
+                        kb.shape[2] * hd, vb.shape[2] * hd, kx.shape[2] * hd, vx.shape[2] * hd]
+            res.append(row)
+        if self.kernel:
+            self.tab.copy_(torch.tensor(tab, dtype=torch.long).view(n, B, 8))
+            self.cpu_rows = None
+        else:
+            self.cpu_rows = [(li, b, res[li][b][0], res[li][b][1], S0s[b]) for li in range(n) for b in range(B)]
+        eager = self.eager
+        for li in range(n):
+            self._replay(li)
+            if eager:
+                qf = self.q[li][1]
+                qfr = [qf[:, :, b:b + 1, :] for b in range(B)]
+            else:
+                qfr = self.qf_rows[li]
+            for b in range(B):
+                S = S0s[b] + 1
+                kx, vx = res[li][b][1][0], res[li][b][1][1]
+                attn = torch.matmul(qfr[b], kx[:, :, :S].transpose(-2, -1))
+                attn = torch._safe_softmax(attn, -1)
+                if self.stage:
+                    torch.matmul(attn, vx[:, :, :S], out=self.stage_buf[li][b:b + 1] if eager else self.stage_rows[li][b])
+                else:
+                    o = torch.matmul(attn, vx[:, :, :S]).to(dtype)
+                    (self.attn_in[li][b] if eager else self.out_rows[li][b]).copy_(o.transpose(1, 2).reshape(self.D))
+        self._replay(n)
+        for li in range(n):
+            for b, cache in enumerate(caches):
+                st, dt = res[li][b]
+                finish_rows(cache.layers[li], st, dt, S0s[b] + 1)
+        self.cpu_rows = None
+        if self.kernel:                                   # idle rounds must not write into request buffers
+            self.tab.copy_(self._scratch_tab())
+        return self.argmax, self.logits
+
+    def _scratch_tab(self):
+        if not hasattr(self, "_scr_tab"):
+            self._scr_tab = torch.tensor(self.scratch_row * (self.n * self.B), dtype=torch.long,
+                                         device=self.tab.device).view(self.n, self.B, 8)
+        return self._scr_tab

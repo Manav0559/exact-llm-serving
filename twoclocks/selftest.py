@@ -64,7 +64,19 @@ def _one(model, device, ex, prompt, tag, n_decode: int = 4):
 @torch.inference_mode()
 def _batched_check(model, device, ex, rng) -> str:
     """Batched decode (B = 3 and 8): every row's logits must equal the provided model's single-request decode
-    of that request, for 3 steps, on requests with different prompt lengths (different positions / caches)."""
+    of that request, on requests with different prompt lengths (different positions / caches). 6 steps:
+    batched, batched, single, batched, batched, single, with the buffer growth constants shrunk to 2 so every
+    request's KV and cached-attention buffers reallocate during the check (growth path of the batched round)."""
+    from . import lean
+    saved = (lean.KV_GROW, lean.DEC_ATTN_GROW)
+    lean.KV_GROW, lean.DEC_ATTN_GROW = 2, 2
+    try:
+        return _batched_check_inner(model, device, ex, rng)
+    finally:
+        lean.KV_GROW, lean.DEC_ATTN_GROW = saved
+
+
+def _batched_check_inner(model, device, ex, rng) -> str:
     from .engine import Req
     vocab = min(int(model.config.vocab_size), 150_000)
     lens = [5, 40, 130, 200, 257, 17, 90, 300]
@@ -73,7 +85,7 @@ def _batched_check(model, device, ex, rng) -> str:
         for i in range(B):
             prompt = [rng.randrange(vocab) for _ in range(lens[i])]
             ref = new_cache(model)
-            r = Req(f"selftest-batch-{B}-{i}", prompt, 4, i)
+            r = Req(f"selftest-batch-{B}-{i}", prompt, 8, i)
             r.cache = new_cache(model)
             spans = chunk_spans(len(prompt))
             for j, (s, e) in enumerate(spans):
@@ -83,14 +95,22 @@ def _batched_check(model, device, ex, rng) -> str:
             reqs.append(r)
             refs.append(ref)
             toks.append(int(torch.argmax(a[0, -1])))
-        for step in range(3):
-            am = ex.run_batched(reqs, toks)
-            got = ex.last_logits
+        for step in range(6):
+            if step % 3 == 2:                                  # single decodes on the same requests
+                rows, am = [], []
+                for i, r in enumerate(reqs):
+                    t = ex.run(r, [toks[i]])
+                    rows.append(ex.last_logits[0, -1].clone())
+                    am.append(int(t))
+                got = rows
+            else:
+                am = [int(x) for x in ex.run_batched(reqs, toks).tolist()]
+                got = ex.last_logits
             nxt = []
             for i in range(B):
                 a = model(input_ids=torch.tensor([[toks[i]]], dtype=torch.long, device=device), past_key_values=refs[i],
                           use_cache=True).logits
-                if not torch.equal(a[0, -1], got[i]) or int(am[i]) != int(torch.argmax(a[0, -1])):
+                if not torch.equal(a[0, -1], got[i]) or am[i] != int(torch.argmax(a[0, -1])):
                     return f"fail:batched:B{B}:step{step}:row{i}"
                 nxt.append(int(torch.argmax(a[0, -1])))
             toks = nxt

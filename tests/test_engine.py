@@ -573,6 +573,87 @@ def test_batched_segment_runner_eager_matches_eager_decoder():
             toks = [int(torch.argmax(x)) for x in rows]
 
 
+def test_batched_fast_append_alternating_growth_prefix():
+    """Batched rounds on the fast path (cached decode attention + KV buffers; row appends done by the runner,
+    CPU reference of the in-graph kernel) alternating with single decodes, with tiny growth constants so both
+    buffers reallocate many times, and one request whose layers are views of another request's buffers
+    (prefix-store style). Logits and cache state must equal the all-single path; both AV output modes."""
+    import os
+    from twoclocks import batched_decode, lean
+    from twoclocks.engine import FastExecutor, Req
+    from twoclocks.model import chunk_spans, new_cache
+    saved = (lean.KV_GROW, lean.DEC_ATTN_GROW)
+    lean.KV_GROW, lean.DEC_ATTN_GROW = 3, 2
+    try:
+        for stage in ("0", "1"):
+            os.environ["TC_BD_STAGE"] = stage
+            batched_decode._DECODERS.clear()
+            model = tiny_model(121)
+            rng = random.Random(122)
+            single = FastExecutor(model, "cpu", runner_mode="eager", dec_attn=True, kv_buf=True)
+            bat = FastExecutor(model, "cpu", runner_mode="eager", dec_attn=True, kv_buf=True, batched=True)
+            assert single.dec_attn and bat.dec_attn and bat.kv_buf
+
+            def prefill(ex, p):
+                r = Req("x", p, 30, 0)
+                r.cache = new_cache(model)
+                spans = chunk_spans(len(p))
+                for j, (s0, e) in enumerate(spans):
+                    t = ex.run(r, p[s0:e], final=(j == len(spans) - 1))
+                return r, int(t.item()) if torch.is_tensor(t) else int(t)
+            prompts = [[rng.randrange(512) for _ in range(n)] for n in (1, 7, 130, 200)]
+            A = [prefill(single, p) for p in prompts] + [prefill(single, prompts[2])]
+            C = [prefill(bat, p) for p in prompts]
+            c4, t4 = prefill(bat, prompts[2])
+            for lay, src in zip(c4.cache.layers, C[2][0].cache.layers):   # share request 2's buffers (views)
+                P = src.keys.shape[-2]
+                lay.keys, lay.values = src.keys[:, :, :P], src.values[:, :, :P]
+                for attr in ("_tc_kv", "_tc_dec"):
+                    if hasattr(lay, attr):
+                        delattr(lay, attr)
+            C.append((c4, t4))
+            ra, rc = [r for r, _ in A], [r for r, _ in C]
+            toks = [t for _, t in A]
+            assert toks == [t for _, t in C]
+            B = len(rc)
+            runner = bat.batched.runner(B, eager=True)
+            assert runner.stage == (stage == "1")
+            for step in range(14):
+                ref = []
+                for i, r in enumerate(ra):
+                    single.run(r, [toks[i]])
+                    ref.append(single.last_logits[0, -1].clone())
+                if step % 4 == 3:                                         # single decodes on the batched requests
+                    got = []
+                    for i, r in enumerate(rc):
+                        bat.run(r, [toks[i]])
+                        got.append(bat.last_logits[0, -1].clone())
+                else:
+                    bat.lean.dec_attn, bat.lean.fused, bat.batched.kv_buf = True, bat.fused, True
+                    am, logits = runner.run([r.cache for r in rc], toks)
+                    got = [logits[i].clone() for i in range(B)]
+                    assert [int(x) for x in am] == [int(torch.argmax(x)) for x in ref], (stage, step)
+                for i in range(B):
+                    assert torch.equal(ref[i], got[i]), (stage, step, i)
+                for i in range(B):                                        # cache state: same rows, same length
+                    for la, lc in zip(ra[i].cache.layers, rc[i].cache.layers):
+                        assert la.keys.shape == lc.keys.shape and torch.equal(la.keys, lc.keys), (stage, step, i)
+                        assert torch.equal(la.values, lc.values), (stage, step, i)
+                        S = lc.keys.shape[-2]
+                        assert lc._tc_kv[2] == S and lc._tc_dec[2] == S, (stage, step, i)
+                        exp = lc.keys.float().repeat_interleave(model.config.num_attention_heads
+                                                                // model.config.num_key_value_heads, dim=-3)
+                        assert torch.equal(lc._tc_dec[1][:, :, :S], lc.values.float().repeat_interleave(
+                            exp.shape[1] // lc.keys.shape[1], dim=-3)), (stage, step, i)
+                toks = [int(torch.argmax(x)) for x in ref]
+            # the prefix-shared request got its own buffers; request 2's rows were never overwritten by it
+            assert rc[4].cache.layers[0].keys.data_ptr() != rc[2].cache.layers[0].keys.data_ptr()
+    finally:
+        lean.KV_GROW, lean.DEC_ATTN_GROW = saved
+        os.environ.pop("TC_BD_STAGE", None)
+        batched_decode._DECODERS.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
