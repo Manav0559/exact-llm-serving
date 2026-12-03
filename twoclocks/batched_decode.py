@@ -237,7 +237,7 @@ class BatchedSegmentRunner:
         self.cpu_rows = None                     # CPU reference: [(layer, row, kv_state, dec_state, S0)]
         # AV output written by matmul(out=) into an fp32 staging buffer; the fp16 cast happens in the graph
         import os
-        self.stage = os.environ.get("TC_BD_STAGE", "0") == "1"
+        self.stage = os.environ.get("TC_BD_STAGE", "1") == "1"
         self.stage_buf = [torch.zeros(B, l.nh, 1, hd, dtype=torch.float32, device=dev) for _ in range(self.n)]
         if not eager:
             self.pool = torch.cuda.graph_pool_handle()
