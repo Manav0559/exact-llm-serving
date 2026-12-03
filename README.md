@@ -126,16 +126,18 @@ Evidence in `evidence/` and `tools/diag_traces.py`:
 - Decode and prefill chunk on two CUDA streams: bit-identical, but only 3-5 ms saved per round.
 - Cached expanded K/V for masked chunks: bit-identical, no measurable gain (`evidence/r9_chunk_kv.md`).
 - Host-overhead work: only 4-5% of a replay is host time between forwards (`tools/host_gaps.py`).
-- Batched decode and speculative verification: a multi-row forward changes fp16 rounding, so it can
-  flip a greedy token relative to the one-row oracle.
+- Batched decode with stock cuBLAS, and speculative verification: a multi-row cuBLAS forward changes fp16
+  rounding, so it can flip a greedy token relative to the one-row oracle. (The adopted batched decode
+  uses kernels that replay the one-row order instead; see Variants.)
 
 ## Key design constraint
 
 Changing how work is batched changes fp16 rounding and can flip a greedy token. So every forward a
 request sees has the reference's shape:
-- batch 1;
+- batch 1 (a batched decode round computes each row with the one-row summation order, so each row is
+  its own batch-1 forward bit for bit);
 - 128-token prefill chunks aligned to position 0;
 - then one token per decode.
 
-Speed comes from cheaper identical forwards, the order of work, and reusing identical prefix
-computations.
+Speed comes from cheaper identical forwards, reading the weights once for several decodes, the order of
+work, and reusing identical prefix computations.
