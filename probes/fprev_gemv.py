@@ -18,7 +18,9 @@ subset (other weights 0). If the kernel flushed subnormals, every output would b
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -31,27 +33,49 @@ BIG, UNIT = BIG_W * X, UNIT_W * X          # 2^27 and 2^-12
 
 
 # ---------------------------------------------------------------- tree reconstruction (pure python)
-def build_tree(lca: np.ndarray) -> list:
-    """lca[i, j] = number of leaves under the LCA of i and j (i != j). Returns a nested-list binary tree of
-    leaf indices, built by agglomeration: repeatedly merge the pair of current clusters whose LCA is
-    smallest; the order of merges reproduces the tree (ties merge clusters that share the same LCA)."""
+def build_merges(lca: np.ndarray):
+    """lca[i, j] = number of leaves under the LCA of i and j (i != j). Union-find over pairs in increasing LCA
+    size: every union of two different sets is one fp32 add of the summation tree. Returns (merges, bad):
+    merges = list of (left_id, right_id) where leaves are 0..n-1 and merge k creates node n+k; bad = number of
+    merges whose resulting set size disagrees with the measured LCA size (0 for a consistent binary tree)."""
     n = lca.shape[0]
-    clusters = {i: (i, frozenset([i])) for i in range(n)}
-    while len(clusters) > 1:
-        keys = list(clusters)
-        best, bi, bj = None, None, None
-        for a_i in range(len(keys)):
-            for a_j in range(a_i + 1, len(keys)):
-                a, b = keys[a_i], keys[a_j]
-                la = next(iter(clusters[a][1]))
-                lb = next(iter(clusters[b][1]))
-                s = lca[la, lb]
-                if best is None or s < best:
-                    best, bi, bj = s, a, b
-        ta, sa = clusters.pop(bi)
-        tb, sb = clusters.pop(bj)
-        clusters[min(bi, bj)] = ([ta, tb] if min(sa) < min(sb) else [tb, ta], sa | sb)
-    return next(iter(clusters.values()))[0]
+    iu, ju = np.triu_indices(n, 1)
+    sz = lca[iu, ju]
+    order = np.argsort(sz, kind="stable")
+    parent = list(range(n))
+    node = list(range(n))          # root leaf -> tree node id of its set
+    size = [1] * n
+    merges, bad = [], 0
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for k in order:
+        a, b = find(int(iu[k])), find(int(ju[k]))
+        if a == b:
+            continue
+        if size[a] < size[b]:
+            a, b = b, a
+        merges.append((node[a], node[b]))
+        parent[b] = a
+        size[a] += size[b]
+        node[a] = n + len(merges) - 1
+        bad += int(size[a] != int(sz[k]))
+        if len(merges) == n - 1:
+            break
+    return merges, bad
+
+
+def merges_eval(merges, v: np.ndarray) -> np.ndarray:
+    """Evaluate the summation tree in fp32 over the last axis of v (any leading batch shape)."""
+    v = np.asarray(v, dtype=np.float32)
+    n = v.shape[-1]
+    vals = list(np.moveaxis(v, -1, 0))
+    for a, b in merges:
+        vals.append((vals[a] + vals[b]).astype(np.float32))
+    return vals[n + len(merges) - 1] if merges else vals[0]
 
 
 def tree_eval(tree, v: np.ndarray) -> np.float32:
@@ -100,64 +124,209 @@ def selftest():
     rt = rand_tree([int(v) for v in rng.permutation(n)])
     for name, f in (("chain", chain), ("lanes", lanes), ("random", lambda t: tree_eval(rt, t))):
         lca = lca_from_fn(f, n)
-        tree = build_tree(lca)
-        ok = all(tree_eval(tree, v) == np.float32(f(v)) for v in (rng.standard_normal((200, n)) * 10 ** rng.uniform(
-            -3, 3, (200, 1))).astype(np.float32))
-        print("selftest", name, "reproduced exactly:", ok)
+        merges, bad = build_merges(lca)
+        V = (rng.standard_normal((200, n)) * 10 ** rng.uniform(-3, 3, (200, 1))).astype(np.float32)
+        ok = bad == 0 and all(merges_eval(merges, v) == np.float32(f(v)) for v in V)
+        print("selftest", name, "n", n, "reproduced exactly:", ok)
         assert ok, name
+    # larger GPU-like case, vectorized: 32 strided lanes (sequential each) + pairwise tree, n = 512
+    n, L = 512, 32
+
+    def lanes_vec(T):
+        parts = np.zeros((T.shape[0], L), dtype=np.float32)
+        for k in range(0, n, L):
+            parts = (parts + T[:, k:k + L]).astype(np.float32)
+        while parts.shape[1] > 1:
+            parts = (parts[:, 0::2] + parts[:, 1::2]).astype(np.float32)
+        return parts[:, 0]
+    iu, ju = np.triu_indices(n, 1)
+    lca = np.zeros((n, n), dtype=np.int64)
+    for s0 in range(0, len(iu), 20000):
+        a, b = iu[s0:s0 + 20000], ju[s0:s0 + 20000]
+        T = np.full((len(a), n), UNIT, dtype=np.float32)
+        r = np.arange(len(a))
+        T[r, a], T[r, b] = BIG, -BIG
+        out = np.rint(lanes_vec(T) / UNIT).astype(np.int64)
+        lca[a, b] = lca[b, a] = n - out
+    merges, bad = build_merges(lca)
+    V = (rng.standard_normal((2000, n)) * 10 ** rng.uniform(-3, 3, (2000, 1))).astype(np.float32)
+    ok = bad == 0 and (merges_eval(merges, V) == lanes_vec(V)).all()
+    print("selftest lanes32 n", n, "reproduced exactly:", ok)
+    assert ok, "lanes32"
 
 
 # ---------------------------------------------------------------- GPU probing of F.linear at M=1
 SHAPES = {"q_proj": (1536, 1536, True), "k_proj": (1536, 256, True), "o_proj": (1536, 1536, False),
           "gate_proj": (1536, 8960, False), "down_proj": (8960, 1536, False), "lm_head": (1536, 151936, False)}
+# expected cuBLAS kernel (substring) and grid x for the oracle's M=1 Linear (evidence r25 Stage 0)
+EXPECT = {"k_proj": ("gemvx", 64), "q_proj": ("gemv2T", 192), "o_proj": ("gemv2T", 192),
+          "gate_proj": ("gemv2T", 1120), "down_proj": ("gemvx", 384), "lm_head": ("gemvx", 9496)}
 
 
-def probe_gpu(shape: str, subset: int, out_dir: Path):
+def emit(tag, **kw):
+    print("FP", json.dumps(dict(tag=tag, **kw)), flush=True)
+
+
+def kernel_guard(shape, run):
+    """Profile one call and check the GEMV kernel name / grid against the oracle's (Stage 0)."""
+    import tempfile
+    import torch
+    from torch.profiler import ProfilerActivity, profile
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        run()
+        torch.cuda.synchronize()
+    path = tempfile.mktemp(suffix=".json")
+    prof.export_chrome_trace(path)
+    ev = [e for e in json.load(open(path))["traceEvents"] if e.get("cat") == "kernel"]
+    ks = [(e["name"], list(e.get("args", {}).get("grid", []))) for e in ev]
+    want, gx = EXPECT[shape]
+    ok = any(want in nm and g[:1] == [gx] for nm, g in ks)
+    emit("kernel", shape=shape, ok=ok, kernels=[(nm[:150], g) for nm, g in ks])
+    return ok
+
+
+def probe_gpu(shape: str, subset: int, out_dir: Path, rows: int, seed: int = 0):
+    import hashlib
+    import zlib
     import torch
     import torch.nn.functional as F
     K, N, bias = SHAPES[shape]
-    dev = "cuda"
-    pos = np.arange(min(K, subset))             # probe the first `subset` positions (others weight 0)
-    n = len(pos)
-    pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
+    dev = os.environ.get("TC_FPREV_DEV", "cuda")    # "cpu" = code-path dry run only (no guard, other kernels)
+    n = min(K, subset)
+    assert n <= 2048, "fp16 output exact only up to 2048 probed positions"
+    iu, ju = np.triu_indices(n, 1)
     lca = np.zeros((n, n), dtype=np.int64)
     x = torch.full((1, K), X, dtype=torch.float16, device=dev)
-    b = torch.zeros(N, dtype=torch.float16, device=dev) if bias else None
-    rows_per_call = N
-    with torch.inference_mode():
-        for s in range(0, len(pairs), rows_per_call):
-            chunk = pairs[s:s + rows_per_call]
+    b0 = torch.zeros(N, dtype=torch.float16, device=dev) if bias else None
+    if dev == "cuda" and not kernel_guard(shape, lambda: F.linear(x, torch.zeros((N, K), dtype=torch.float16, device=dev), b0)):
+        emit("abort", shape=shape, reason="probe call does not hit the oracle's kernel")
+        return None
+
+    def run_pairs(A, B, shift):
+        """One pair per output row (row = (k + shift) % N); returns the raw unit counts."""
+        out = np.empty(len(A), dtype=np.float64)
+        for s in range(0, len(A), N):
+            a = torch.as_tensor(A[s:s + N], device=dev)
+            c = torch.as_tensor(B[s:s + N], device=dev)
+            m = len(a)
+            r = (torch.arange(m, device=dev) + shift) % N
             W = torch.zeros((N, K), dtype=torch.float16, device=dev)
-            W[: len(chunk), pos] = UNIT_W
-            ia = torch.tensor([pos[a] for a, _ in chunk], device=dev)
-            ib = torch.tensor([pos[c] for _, c in chunk], device=dev)
-            r = torch.arange(len(chunk), device=dev)
-            W[r, ia] = BIG_W
-            W[r, ib] = -BIG_W
-            y = F.linear(x, W, b)[0, : len(chunk)].float().cpu().numpy()
-            for (a, c), val in zip(chunk, y):
-                lca[a, c] = lca[c, a] = n - int(round(float(val) / UNIT))
-    if (lca[np.triu_indices(n, 1)] == n).all():
-        print("FP", json.dumps(dict(shape=shape, error="all outputs 0: subnormal units flushed?")), flush=True)
+            W[:, :n] = UNIT_W
+            W[r, a] = BIG_W
+            W[r, c] = -BIG_W
+            y = F.linear(x, W, b0)[0].float()
+            out[s:s + m] = (y[r] / UNIT).cpu().numpy()
+        return out
+
+    with torch.inference_mode():
+        cnt = run_pairs(iu, ju, 0)
+        # sanity on every output: finite, integer count of units, within [0, n-2]
+        bad = ~np.isfinite(cnt) | (np.abs(cnt - np.rint(cnt)) > 0) | (cnt < 0) | (cnt > n - 2)
+        if (np.rint(cnt) == 0).all():
+            emit("abort", shape=shape, reason="all outputs 0 (units flushed?)")
+            return None
+        lca[iu, ju] = lca[ju, iu] = n - np.rint(cnt).astype(np.int64)
+        # row independence: re-probe a sample of pairs on shifted output rows
+        rng = np.random.default_rng(seed)
+        smp = rng.choice(len(iu), size=min(4000, len(iu)), replace=False)
+        cnt2 = run_pairs(iu[smp], ju[smp], 101)
+        row_diff = int((np.rint(cnt2) != np.rint(cnt[smp])).sum())
+        # bias as an extra leaf: x = 1, term i = -2^15, bias = +2^15, units 2^-24 (count exact in fp16 <= 2048)
+        lca_bias = None
+        if bias:
+            x1 = torch.ones((1, K), dtype=torch.float16, device=dev)
+            bb = torch.full((N,), 2.0 ** 15, dtype=torch.float16, device=dev)
+            cb = np.empty(n, dtype=np.float64)
+            for s in range(0, n, N):
+                idx = torch.arange(s, min(n, s + N), device=dev)
+                m = len(idx)
+                W = torch.zeros((N, K), dtype=torch.float16, device=dev)
+                W[:, :n] = 2.0 ** -24
+                W[torch.arange(m, device=dev), idx] = -2.0 ** 15
+                y = F.linear(x1, W, bb)[0, :m].float()
+                cb[s:s + m] = (y / 2.0 ** -24).cpu().numpy()
+            # units outside LCA(bias, i) = (n - 1) - (|LCA| - 2), |LCA| counting leaves incl. bias and i
+            lca_bias = (n + 1) - np.rint(cb).astype(np.int64)
+    emit("probe", shape=shape, K=K, N=N, probed=n, pairs=int(len(iu)), bad_outputs=int(bad.sum()),
+         row_shift_diffs=row_diff, distinct_lca=len(set(lca[iu, ju].tolist())),
+         bias_lca_sizes=(sorted(set(lca_bias.tolist()))[:20] if lca_bias is not None else None))
     out_dir.mkdir(parents=True, exist_ok=True)
     np.save(out_dir / f"lca_{shape}_{n}.npy", lca)
-    sizes = sorted(set(lca[np.triu_indices(n, 1)].tolist()))
-    print("FP", json.dumps(dict(shape=shape, K=K, N=N, probed=n, pairs=len(pairs), distinct_lca_sizes=sizes[:40],
-                                n_sizes=len(sizes))), flush=True)
-    return lca
+    # tree: the bias is leaf n when it sits inside the tree (LCA with some leaf smaller than the root)
+    bias_inside = lca_bias is not None and int(lca_bias.min()) < n + 1
+    if bias_inside:
+        full = np.zeros((n + 1, n + 1), dtype=np.int64)
+        full[:n, :n] = lca
+        full[n, :n] = full[:n, n] = lca_bias
+        merges, inconsistent = build_merges(full)
+    else:
+        merges, inconsistent = build_merges(lca)
+    emit("tree", shape=shape, merges=len(merges), inconsistent=inconsistent, bias_inside=bias_inside)
+    if n < K:
+        emit("note", shape=shape, msg="subset probe: validation skipped (needs the full K)")
+        return merges
+    # validation: replay the tree in fp32 on the GPU vs F.linear, bit for bit after the fp16 cast
+    g = torch.Generator(device=dev).manual_seed(seed)
+    res = {}
+    done = 0
+    calls = max(1, rows // N)
+    with torch.inference_mode():
+        while done < calls:
+            nb = min(16, calls - done)
+            ws = 10 ** (torch.rand((nb, N, 1), generator=g, device=dev) * 2 - 2.5)
+            W = (torch.randn((nb, N, K), generator=g, device=dev) * ws).half()
+            xs = 10 ** (torch.rand((nb, 1), generator=g, device=dev) * 2 - 1)
+            xx = (torch.randn((nb, K), generator=g, device=dev) * xs).half()
+            if (done // 16) % 3 == 2:           # heavy-cancellation batches
+                h = K // 2
+                xx[:, h:] = xx[:, :h]
+                W[:, :, h:] = -W[:, :, :h]
+                W[:, :, :8] *= 4
+            bz = (torch.randn((nb, N), generator=g, device=dev) * 0.5).half() if bias else None
+            ref = torch.stack([F.linear(xx[i:i + 1], W[i], None if bz is None else bz[i])[0] for i in range(nb)])
+            P = (W.float() * xx.float()[:, None, :]).reshape(nb * N, K)
+            vals = [P[:, k] for k in range(K)]
+            if bias_inside:
+                vals.append(bz.float().reshape(-1))
+            for a, c in merges:
+                vals.append(vals[a] + vals[c])
+            root = vals[-1]
+            variants = {}
+            if bias_inside:
+                variants["leaf"] = root.half()
+            elif bias:
+                bf = bz.float().reshape(-1)
+                variants["post32"] = (root + bf).half()
+                variants["post16"] = (root.half().float() + bf).half()
+            else:
+                variants["nobias"] = root.half()
+            refv = ref.reshape(-1).view(torch.int16)
+            for k, v in variants.items():
+                res[k] = res.get(k, 0) + int((v.view(torch.int16) != refv).sum())
+            del vals, P, W
+            done += nb
+    emit("validate", shape=shape, rows=calls * N, mismatches=res, exact=[k for k, v in res.items() if v == 0])
+    raw = np.asarray(merges, dtype=np.uint16).tobytes()
+    blob = base64.b64encode(zlib.compress(raw, 9)).decode()
+    emit("payload_head", shape=shape, leaves=n + int(bias_inside), merges=len(merges), b64_len=len(blob),
+         sha256=hashlib.sha256(raw).hexdigest())
+    for i in range(0, len(blob), 380):
+        print(f"FPB {shape} {i // 380:03d} {blob[i:i + 380]}", flush=True)
+    return merges
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--shape", default="k_proj", choices=list(SHAPES))
-    ap.add_argument("--subset", type=int, default=256, help="positions probed (<= 2048)")
+    ap.add_argument("--subset", type=int, default=2048, help="positions probed (<= 2048; full K when K <= 2048)")
+    ap.add_argument("--rows", type=int, default=1_000_000, help="validation dot products (full-K probes only)")
     ap.add_argument("--out", type=Path, default=Path("results/fprev"))
     a = ap.parse_args()
     if a.selftest:
         selftest()
         return
-    probe_gpu(a.shape, a.subset, a.out)
+    probe_gpu(a.shape, a.subset, a.out, a.rows)
 
 
 if __name__ == "__main__":
