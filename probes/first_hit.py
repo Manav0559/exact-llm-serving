@@ -28,8 +28,10 @@ def main():
     model = load_target()
     ctx = SimpleNamespace(target=model, device="cuda", eos_id=151643, max_active=8)
     rng = random.Random(17)
-    reqs = [dict(request_id=f"r{i}", arrival_ms=400 * i, prompt_ids=[rng.randrange(150000) for _ in range(L)],
-                 output_tokens=3) for i, L in enumerate(LENGTHS)]
+    gap = int(os.environ.get("FH_GAP_MS", "400"))      # FH_GAP_MS=0 FH_OUT=40: >= 3 concurrent decoders
+    n_out = int(os.environ.get("FH_OUT", "3"))
+    reqs = [dict(request_id=f"r{i}", arrival_ms=gap * i, prompt_ids=[rng.randrange(150000) for _ in range(L)],
+                 output_tokens=n_out) for i, L in enumerate(LENGTHS)]
     make = lambda: make_variant(ctx, "optimized")  # noqa: E731
     driver.warmup(make)
     ttfts = []
@@ -38,7 +40,7 @@ def main():
         rec = driver.run_replay(eng, reqs)
         ttfts.append({k: rec["commit_ms"][k][0] - rec["scheduled_arrival_ms"][k] for k in rec["commit_ms"]})
         counters = dict(eng.counters)
-    oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], 3) for r in reqs}
+    oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], n_out) for r in reqs}
     exact = all(rec["token_ids"][k] == oracle[k] for k in oracle)
     rows = [dict(rid=r["request_id"], L=len(r["prompt_ids"]), final_chunk=(len(r["prompt_ids"]) - 1) % 128 + 1,
                  ttft1=round(ttfts[0][r["request_id"]], 1), ttft2=round(ttfts[1][r["request_id"]], 1))
@@ -46,7 +48,9 @@ def main():
     worst = max(rows, key=lambda x: x["ttft1"] - x["ttft2"])
     print("FH", json.dumps(dict(tag="first_hit", executor_env=os.environ.get("TC_EXECUTOR", ""),
                                 executor=counters.get("executor"), selftest=counters.get("fast_selftest"),
-                                exact=exact, worst_excess_ms=round(worst["ttft1"] - worst["ttft2"], 1),
+                                exact=exact, gap_ms=gap, out=n_out,
+                                batched_rounds=counters.get("batched_rounds"), batched_rows=counters.get("batched_rows"),
+                                worst_excess_ms=round(worst["ttft1"] - worst["ttft2"], 1),
                                 worst=worst)), flush=True)
     for r in rows:
         print("FH", json.dumps(dict(tag="row", **r)), flush=True)
