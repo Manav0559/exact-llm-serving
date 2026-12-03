@@ -4,7 +4,7 @@ batched-decode study; orders from evidence/r26_fprev_stage1.md, CPU reference tw
 Each program owns BLOCK_N output columns and ALL B input rows, so every weight element is read once per
 batch instead of once per request. The accumulation mirrors cuBLAS exactly:
 
-  gemvx  (k/v_proj on the T4): 32 lanes; lane l sums x[l]w[l], x[l+32]w[l+32], ... sequentially; then the
+  gemvx:L (k/v/down_proj L=32, lm_head L=8): lane l sums x[l]w[l], x[l+L]w[l+L], ... sequentially; then the
          shuffle-down tree lane l += lane l+16, +8, +4, +2, +1 (done with reshape / split / add, not tl.sum).
   gemv2T (q_proj on the T4):   16 lanes, K in segments of 512; per segment lane l sums s*512+l, +16, ...
          from a fresh accumulator; per lane (seg0 + seg1) + seg2 ...; then the 16 lane sums are added strictly
@@ -42,21 +42,25 @@ if HAVE_TRITON:
 
     @triton.jit
     def _gemvx_kernel(x_ptr, w_ptr, b_ptr, y_ptr, B, N, K, sxb, swn, syb,
-                      HAS_BIAS: tl.constexpr, BB: tl.constexpr, BN: tl.constexpr, CHAIN: tl.constexpr):
+                      HAS_BIAS: tl.constexpr, BB: tl.constexpr, BN: tl.constexpr, CHAIN: tl.constexpr,
+                      LANES: tl.constexpr):
         pid = tl.program_id(0)
         offs_n = pid * BN + tl.arange(0, BN)
         offs_b = tl.arange(0, BB)
-        lane = tl.arange(0, 32)
+        lane = tl.arange(0, LANES)
         mn = offs_n < N
         mb = offs_b < B
-        acc = tl.zeros([BB, BN, 32], dtype=tl.float32)
+        acc = tl.zeros([BB, BN, LANES], dtype=tl.float32)
         for j in range(CHAIN):
-            k = j * 32 + lane
+            k = j * LANES + lane
             w = tl.load(w_ptr + offs_n[:, None] * swn + k[None, :], mask=mn[:, None], other=0.0).to(tl.float32)
             x = tl.load(x_ptr + offs_b[:, None] * sxb + k[None, :], mask=mb[:, None], other=0.0).to(tl.float32)
             acc = acc + x[:, None, :] * w[None, :, :]
-        v = _halve(acc, BB, BN, 16)
-        v = _halve(v, BB, BN, 8)
+        v = acc
+        if LANES >= 32:
+            v = _halve(v, BB, BN, 16)
+        if LANES >= 16:
+            v = _halve(v, BB, BN, 8)
         v = _halve(v, BB, BN, 4)
         v = _halve(v, BB, BN, 2)
         v = _halve(v, BB, BN, 1)
@@ -96,10 +100,17 @@ def available(device) -> bool:
     return HAVE_TRITON and str(device).startswith("cuda")
 
 
+# Kernel family per decode Linear, measured on the T4 (evidence/r26, r27): (family, lanes)
+QWEN_DECODE_FAMILY = {"q_proj": ("gemv2t", 16), "k_proj": ("gemvx", 32), "v_proj": ("gemvx", 32),
+                      "o_proj": ("gemv2t", 16), "gate_proj": ("gemv2t", 16), "up_proj": ("gemv2t", 16),
+                      "down_proj": ("gemvx", 32), "lm_head": ("gemvx", 8)}
+
+
 def batched_linear(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, family: str,
-                   block_n: int = 16) -> torch.Tensor:
+                   block_n: int = 16, lanes: int = 32) -> torch.Tensor:
     """X: [B, K] fp16 (B <= 8), W: [N, K] fp16 contiguous, bias: [N] fp16 or None. Returns [B, N] fp16 equal,
-    row by row, to cuBLAS's M=1 F.linear for the given kernel family ("gemvx" or "gemv2t")."""
+    row by row, to cuBLAS's M=1 F.linear for the given kernel family ("gemvx" with `lanes` 32 or 8, or
+    "gemv2t")."""
     B, K = X.shape
     N = W.shape[0]
     assert W.is_contiguous() and X.stride(1) == 1 and B <= 8
@@ -107,9 +118,9 @@ def batched_linear(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, 
     grid = (triton.cdiv(N, block_n),)
     b = bias if bias is not None else W  # dummy pointer when no bias
     if family == "gemvx":
-        assert K % 32 == 0
+        assert K % lanes == 0 and lanes in (8, 16, 32)
         _gemvx_kernel[grid](X, W, b, y, B, N, K, X.stride(0), W.stride(0), y.stride(0), HAS_BIAS=bias is not None,
-                            BB=8, BN=block_n, CHAIN=K // 32, enable_fp_fusion=False)
+                            BB=8, BN=block_n, CHAIN=K // lanes, LANES=lanes, enable_fp_fusion=False)
     elif family == "gemv2t":
         assert K % 512 == 0
         _gemv2t_kernel[grid](X, W, b, y, B, N, K, X.stride(0), W.stride(0), y.stride(0), HAS_BIAS=bias is not None,
@@ -119,9 +130,10 @@ def batched_linear(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, 
     return y
 
 
-def emulate(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, family: str) -> torch.Tensor:
+def emulate(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, family: str,
+            lanes: int = 32) -> torch.Tensor:
     """CPU reference for batched_linear: the same order through twoclocks.batched_gemv.replay."""
     from .batched_gemv import gemv2t_merges, gemvx_merges, replay
     K = W.shape[1]
-    merges = gemvx_merges(K) if family == "gemvx" else gemv2t_merges(K)
+    merges = gemvx_merges(K, lanes) if family == "gemvx" else gemv2t_merges(K)
     return replay(merges, W, X, bias, "post32")

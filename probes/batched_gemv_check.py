@@ -45,32 +45,37 @@ def time_ms(fn, reps=50):
 def main():
     model = load_target()
     gen = torch.Generator(device="cuda").manual_seed(0)
+    from twoclocks.triton_gemv import QWEN_DECODE_FAMILY
+    targets = []
     for li in (0, 14):
         lay = model.model.layers[li]
         a, m = lay.self_attn, lay.mlp
         for name, lin in (("q_proj", a.q_proj), ("k_proj", a.k_proj), ("v_proj", a.v_proj), ("o_proj", a.o_proj),
                           ("gate_proj", m.gate_proj), ("up_proj", m.up_proj), ("down_proj", m.down_proj)):
-            W, bias = lin.weight, lin.bias
-            K = W.shape[1]
-            for fam in ("gemvx", "gemv2t"):
-                if (fam == "gemvx" and K % 32) or (fam == "gemv2t" and K % 512):
-                    continue
-                diffs = rows = 0
-                for B in (1, 2, 4, 8):
-                    for _ in range(20000 // 4 // B):
-                        X = (torch.randn((B, K), device="cuda", generator=gen) * (0.3 + 3 * torch.rand(1, device="cuda",
-                                                                                                    generator=gen))).half()
-                        yb = batched_linear(X, W, bias, fam)
-                        for b in range(B):
-                            ref = F.linear(X[b:b + 1], W, bias)[0]
-                            diffs += int(not torch.equal(ref, yb[b]))
-                            rows += 1
-                X8 = torch.randn((8, K), device="cuda", generator=gen).half()
-                t_ref = time_ms(lambda: [F.linear(X8[b:b + 1], W, bias) for b in range(8)])
-                t_bat = time_ms(lambda: batched_linear(X8, W, bias, fam))
-                out("shape", layer=li, linear=name, K=K, N=W.shape[0], family=fam, rows=rows, diff_rows=diffs,
-                    ms_8x_cublas=round(t_ref, 3), ms_batched_B8=round(t_bat, 3), speedup=round(t_ref / t_bat, 2))
-
+            targets.append((li, name, lin.weight, lin.bias))
+    targets.append(("-", "lm_head", model.lm_head.weight, None))
+    for li, name, W, bias in targets:
+        fam, lanes = QWEN_DECODE_FAMILY[name]
+        K = W.shape[1]
+        diffs = rows = 0
+        for B in (1, 2, 4, 8):
+            n_batches = (20000 if name != "lm_head" else 2000) // 4 // B
+            for _ in range(n_batches):
+                scale = 0.3 + 3 * torch.rand(1, device="cuda", generator=gen)
+                X = (torch.randn((B, K), device="cuda", generator=gen) * scale).half()
+                yb = batched_linear(X, W, bias, fam, lanes=lanes)
+                for b in range(B):
+                    ref = F.linear(X[b:b + 1], W, bias)[0]
+                    diffs += int(not torch.equal(ref, yb[b]))
+                    rows += 1
+        X8 = torch.randn((8, K), device="cuda", generator=gen).half()
+        t_ref = time_ms(lambda: [F.linear(X8[b:b + 1], W, bias) for b in range(8)])
+        t_bat = time_ms(lambda: batched_linear(X8, W, bias, fam, lanes=lanes))
+        t_one = time_ms(lambda: batched_linear(X8[:1], W, bias, fam, lanes=lanes))
+        t_ref1 = time_ms(lambda: F.linear(X8[:1], W, bias))
+        out("shape", layer=li, linear=name, K=K, N=W.shape[0], family=fam, lanes=lanes, rows=rows, diff_rows=diffs,
+            ms_cublas_1=round(t_ref1, 3), ms_cublas_8x=round(t_ref, 3), ms_batched_B1=round(t_one, 3),
+            ms_batched_B8=round(t_bat, 3), speedup_B8=round(t_ref / t_bat, 2))
 
 if __name__ == "__main__":
     main()
