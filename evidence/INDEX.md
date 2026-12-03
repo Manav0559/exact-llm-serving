@@ -45,6 +45,13 @@ ship commit (tag `final-2dec-b`).
 | `r20_logits.md` | `TC_FINAL_LOGITS=last` (oracle with logits_to_keep=1) | exact on stress with last-row graph runners |
 | `r23_follow.md` | `TC_FOLLOW=1` (repeated prompt re-sends the earlier request's tokens) | exact with the final engine; enable only if the organizers allow it |
 
+## Research: exact batched decode (in progress, not in the shipped engine)
+
+| File | Tested | Result | Decision |
+|---|---|---|---|
+| `r25_exact_batched_decode_plan.md` | Plan + Stage 0: which cuBLAS kernels the oracle's M=1 Linears run | gemv2T (q/o/gate/up), gemvx (k/v/down/lm_head) | proceed to Stage 1 |
+| `r26_fprev_stage1.md`, `fprev/merges_*.json` | FPRev order recovery on the T4 (k_proj gemvx, q_proj gemv2T) | both orders reproduced bit-exact on ~1e6 rows each; bias added after the root in fp32 | Stage 1 pass -> Stage 2 (batched Triton kernels) |
+
 ## Machine sensitivity
 
 `r8_ab_end_to_end.md`, `r16_final_confirmation.md`: the reference engine is CPU-bound, ours is GPU-bound,
