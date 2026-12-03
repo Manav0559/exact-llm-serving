@@ -1,6 +1,7 @@
 """T4 sweep of launch configurations for twoclocks.triton_gemv.batched_linear (none of them changes the
-summation order): block_n x num_warps x unroll (chain steps per load), per decode Linear shape, B = 8.
-Each config is first checked bit for bit against F.linear on 2,000 rows (B=8 batches), then timed
+summation order): block_n {4,8,16} x num_warps {2,4,8} x unroll {2,4} (18 per shape), B = 8.
+Each config is first checked bit for bit against F.linear on ~500 rows (re-verify the winner with the full
+batched_gemv_check), then timed
 (CUDA events, median of 50). Prints the fastest exact config per shape.
 
   python probes/batched_gemv_tune.py           # prints BT lines (JSON)
@@ -48,12 +49,12 @@ def main():
         X8 = torch.randn((8, K), device="cuda", generator=gen).half()
         t_ref = time_ms(lambda: [F.linear(X8[b:b + 1], W, bias) for b in range(8)])
         best = None
-        for bn, nw, J in itertools.product((4, 8, 16, 32, 64), (1, 2, 4, 8), (1, 2, 4)):
+        for bn, nw, J in itertools.product((4, 8, 16), (2, 4, 8), (2, 4)):
             if (fam == "gemvx" and K % (lanes * J)) or (fam == "gemv2t" and 512 % (16 * J)):
                 continue
             try:
                 diffs = 0
-                for _ in range(250 if name != "lm_head" else 25):
+                for _ in range(63 if name != "lm_head" else 8):
                     X = (torch.randn((8, K), device="cuda", generator=gen) * 2).half()
                     yb = batched_linear(X, W, bias, fam, block_n=bn, lanes=lanes, num_warps=nw, unroll=J)
                     for b in range(8):
@@ -67,9 +68,13 @@ def main():
             if diffs == 0 and (best is None or t < best[0]):
                 best = (t, bn, nw, J)
         if best:
-            print("BT", json.dumps(dict(linear=name, best=dict(bn=best[1], warps=best[2], unroll=best[3],
-                                                               ms_B8=round(best[0], 4), speedup=round(t_ref / best[0], 2)))),
-                  flush=True)
+            _, bn, nw, J = best
+            X1 = X8[:1]
+            t_b1 = time_ms(lambda: batched_linear(X1, W, bias, fam, block_n=bn, lanes=lanes, num_warps=nw, unroll=J))
+            t_c1 = time_ms(lambda: F.linear(X1, W, bias))
+            print("BT", json.dumps(dict(linear=name, best=dict(bn=bn, warps=nw, unroll=J, ms_B8=round(best[0], 4),
+                                                               speedup_B8=round(t_ref / best[0], 2), ms_B1=round(t_b1, 4),
+                                                               ms_cublas_1=round(t_c1, 4)))), flush=True)
 
 
 if __name__ == "__main__":

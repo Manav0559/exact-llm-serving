@@ -62,6 +62,42 @@ def _one(model, device, ex, prompt, tag, n_decode: int = 4):
 
 
 @torch.inference_mode()
+def _batched_check(model, device, ex, rng) -> str:
+    """Batched decode (B = 3 and 8): every row's logits must equal the provided model's single-request decode
+    of that request, for 3 steps, on requests with different prompt lengths (different positions / caches)."""
+    from .engine import Req
+    vocab = min(int(model.config.vocab_size), 150_000)
+    lens = [5, 40, 130, 200, 257, 17, 90, 300]
+    for B in (3, 8):
+        reqs, refs, toks = [], [], []
+        for i in range(B):
+            prompt = [rng.randrange(vocab) for _ in range(lens[i])]
+            ref = new_cache(model)
+            r = Req(f"selftest-batch-{B}-{i}", prompt, 4, i)
+            r.cache = new_cache(model)
+            spans = chunk_spans(len(prompt))
+            for j, (s, e) in enumerate(spans):
+                a = model(input_ids=torch.tensor([prompt[s:e]], dtype=torch.long, device=device), past_key_values=ref,
+                          use_cache=True, **call_kwargs(e - s)).logits
+                ex.run(r, prompt[s:e], final=(j == len(spans) - 1))
+            reqs.append(r)
+            refs.append(ref)
+            toks.append(int(torch.argmax(a[0, -1])))
+        for step in range(3):
+            am = ex.run_batched(reqs, toks)
+            got = ex.last_logits
+            nxt = []
+            for i in range(B):
+                a = model(input_ids=torch.tensor([[toks[i]]], dtype=torch.long, device=device), past_key_values=refs[i],
+                          use_cache=True).logits
+                if not torch.equal(a[0, -1], got[i]) or int(am[i]) != int(torch.argmax(a[0, -1])):
+                    return f"fail:batched:B{B}:step{step}:row{i}"
+                nxt.append(int(torch.argmax(a[0, -1])))
+            toks = nxt
+    return "ok"
+
+
+@torch.inference_mode()
 def fast_selftest(model, device, make_executor) -> str:
     rng = random.Random(1234)
     vocab = min(int(model.config.vocab_size), 150_000)
@@ -76,4 +112,6 @@ def fast_selftest(model, device, make_executor) -> str:
         res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag, nd)
         if res != "ok":
             return res
+    if getattr(ex, "batched", None) is not None:
+        return _batched_check(model, device, ex, rng)
     return "ok"
