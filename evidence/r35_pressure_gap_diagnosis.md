@@ -30,4 +30,26 @@ no machine noise) predicts no sub-cap Pressure trace on these seeds either.
 - Margin: a trace drops below the cap when baseline/ours < 2, i.e. our heavy round > half the baseline's worst gap.
   With baseline gaps as low as 260 ms, rounds above ~130 ms are at risk; 3 of 10 traces here had ours >= 131 ms.
 
-Targeted repeat A/B on the borderline traces (13/3, 13/5, 12/1; 3 repeats each, final-3dec vs batch-stage1): running.
+## Targeted repeat A/B on the borderline traces (3 repeats each, interleaved, same T4)
+
+Our p95 worst gap (ms); every replay exact (18/18), no warnings.
+
+| trace | final-3dec r1 / r2 / r3 | batch-stage1 r1 / r2 / r3 |
+|---|---|---|
+| 13/3 | 104 / 102 / 104 | 109 / 96 / 95 |
+| 13/5 | 122 / 112 / 113 | 97 / 104 / 103 |
+| 12/1 | 113 / 119 / 128 | 96 / 97 / 99 |
+| **mean** | **113** | **99** |
+
+Baseline worst gaps in the same 18 replays: 262-453 ms; ratios 2.33-4.05 (final-3dec) and 2.67-4.04 (batch-stage1);
+no sub-cap trace in either build.
+
+## Reading
+- batch-stage1 lowers our worst gap by ~12% (lower in 8 of 9 pairs). That's less than the round speed-up (B = 8:
+  81 -> 47 ms) suggests, because the worst round usually has fewer than 8 decoders and always includes a chunk.
+- A trace falls below the cap only when the baseline's worst gap < 2x ours: < ~226 ms for final-3dec, < ~198 ms for
+  batch-stage1. The baseline never went below 260 ms in 28 replays here, so both builds keep the cap on these traces.
+- The r32 sub-cap results (1.48x, 1.73x) did not reproduce in 4 more replays of those traces. Most likely a one-off
+  stall on the shared Colab VM; neither build would prevent that.
+- Decision unchanged: final-3dec stays shipped (r33 gate 4). The ~12% headroom is real but does not move points on a
+  Colab-like judge.
