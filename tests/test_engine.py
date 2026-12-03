@@ -422,6 +422,46 @@ def test_kv_buffer_append_exact_and_prefix_safe():
         _SELFTEST.clear()
 
 
+def test_batched_gemv_replay_matches_reference_order():
+    """twoclocks.batched_gemv.replay reproduces a given fp32 summation order bit for bit for every output row
+    and every input row (chain, lane+tree and random trees; bias after / as first leaf)."""
+    import numpy as np
+    from twoclocks.batched_gemv import chain_merges, reference_dot, replay, tree_to_merges
+    rng = np.random.default_rng(3)
+    K, N, B = 24, 5, 3
+
+    def rand_tree(idx):
+        if len(idx) == 1:
+            return int(idx[0])
+        c = int(rng.integers(1, len(idx)))
+        return [rand_tree(idx[:c]), rand_tree(idx[c:])]
+
+    lanes = [[[[0, 4], [8, 12]], [[16, 20], 1]], [[[5, 9], [13, 17]], [[21, 2], [6, 10]]]]
+    rest = [k for k in range(K) if k not in {0, 4, 8, 12, 16, 20, 1, 5, 9, 13, 17, 21, 2, 6, 10}]
+    for k in rest:
+        lanes = [lanes, k]
+    orders = [chain_merges(K), tree_to_merges(rand_tree(list(rng.permutation(K))), K), tree_to_merges(lanes, K)]
+    W = torch.from_numpy((rng.standard_normal((N, K)) * 3).astype(np.float16))
+    X = torch.from_numpy((rng.standard_normal((B, K)) * 3).astype(np.float16))
+    bias = torch.from_numpy(rng.standard_normal(N).astype(np.float16))
+    for merges in orders:
+        y = replay(merges, W, X)
+        for b in range(B):
+            for o in range(N):
+                terms = (X[b].float() * W[o].float()).numpy()
+                assert np.float16(reference_dot(merges, terms)) == y[b, o].numpy(), (b, o)
+        yb = replay(merges, W, X, bias, "after")
+        for b in range(B):
+            for o in range(N):
+                terms = (X[b].float() * W[o].float()).numpy()
+                ref = np.float16(np.float32(reference_dot(merges, terms) + np.float32(bias[o])))
+                assert ref == yb[b, o].numpy(), (b, o)
+    m1 = chain_merges(K + 1)
+    yi = replay(m1, W, X, bias, "init")
+    terms = np.concatenate([[np.float32(bias[0])], (X[0].float() * W[0].float()).numpy()])
+    assert np.float16(reference_dot(m1, terms)) == yi[0, 0].numpy()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
