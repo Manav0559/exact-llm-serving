@@ -45,6 +45,7 @@ ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
 
 | File | Switch | Status |
 |---|---|---|
+| `r33_batched_append_decision.md` | branch `batched-append` (in-graph cache appends; B8 round 2.81x) | exact on the T4; <= 0.06 points on judge-machine models, so parked |
 | `r20_logits.md` | `TC_FINAL_LOGITS=last` (oracle with logits_to_keep=1) | exact on stress with last-row graph runners |
 | `r23_follow.md` | `TC_FOLLOW=1` (repeated prompt re-sends the earlier request's tokens) | exact with the final engine; enable only if the organizers allow it |
 
