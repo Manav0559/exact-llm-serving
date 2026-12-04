@@ -3,7 +3,7 @@
 One line per experiment: what was tested, the key measured number, and the decision. All GPU runs used a
 Tesla T4 (Colab for r1-r6, Kaggle from r7 onward) with torch 2.12.0+cu126 and transformers 5.15.1.
 Kaggle runs are development measurements; the official practice numbers come from a Colab run of the
-ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
+ship commit (tag `final-3dec-b`; before 3 Dec: `final-2dec-b`).
 
 ## Exactness (what keeps every token identical)
 
