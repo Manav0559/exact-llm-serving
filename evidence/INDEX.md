@@ -15,6 +15,7 @@ ship commit (tag `final-3dec-b`; before 3 Dec: `final-2dec-b`).
 | `r22_robust.md` | Six adversarial traces at the envelope limits + 20 stress traces | all exact, guards pass, peak 6.9 GB, max 30 s | engine robust |
 | `r19_ship.md` | Ship commit: partial graphs (124 cases), practice, stress seeds 5-6 | all exact | engine frozen |
 | `r32_final_reverify_batch_default.md` | Ship `final-3dec` defaults on a fresh T4: batched check, first_hit (sparse + dense, 90 batched rounds), practice x3, stress seeds 12-13 | all exact, every guard passes, selftest ok on fast/batch; seeds Burst 20.0 / 19.87, Pressure 19.45 / 18.95 | ship |
+| `r38_ship_on_kaggle.md` | Ship final-3dec-b on a Kaggle T4: batched check, 6 edge cases, dense first_hit, stress seeds 14-15 | 26/26 exact, 0 guard failures, fast/batch + selftest ok; seeds Burst 20.0 / 19.93, Pressure 20.0 / 20.0 | exact on a second machine type |
 
 ## Speed mechanisms (adopted)
 
