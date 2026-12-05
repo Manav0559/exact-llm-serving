@@ -110,6 +110,10 @@ def make_variant(context, variant: str):
     executor = os.environ.get("TC_EXECUTOR", "fast") if _is_qwen(model) and ablate != "executor" else "solo"
     # exact batched decode when >= TC_BATCH requests decode (default 3, evidence r31); TC_BATCH=0 turns it off
     batch_t = int(os.environ.get("TC_BATCH", "3")) if ablate != "batch" else 0
+    if batch_t and str(device).startswith("cuda"):
+        from .triton_gemv import available as _bg_available
+        if not _bg_available(device):    # without Triton the batched round is per-row and slower than singles
+            batch_t = 0
     if batch_t and executor.startswith("fast"):
         executor += "/batch"
     executor, selftest = checked_executor(model, device, executor) if _is_qwen(model) else (executor, "n/a")

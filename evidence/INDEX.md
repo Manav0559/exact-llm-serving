@@ -3,7 +3,7 @@
 One line per experiment: what was tested, the key measured number, and the decision. All GPU runs used a
 Tesla T4 (Colab for r1-r6, Kaggle from r7 onward) with torch 2.12.0+cu126 and transformers 5.15.1.
 Kaggle runs are development measurements; the official practice numbers come from a Colab run of the
-ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
+ship commit (tag `final-3dec-b`; before 3 Dec: `final-2dec-b`).
 
 ## Exactness (what keeps every token identical)
 
@@ -45,6 +45,7 @@ ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
 
 | File | Switch | Status |
 |---|---|---|
+| `r33_batched_append_decision.md` | branch `batched-append` (in-graph cache appends; B8 round 2.81x) | exact on the T4; <= 0.06 points on judge-machine models, so parked |
 | `r20_logits.md` | `TC_FINAL_LOGITS=last` (oracle with logits_to_keep=1) | exact on stress with last-row graph runners |
 | `r23_follow.md` | `TC_FOLLOW=1` (repeated prompt re-sends the earlier request's tokens) | exact with the final engine; enable only if the organizers allow it |
 
@@ -66,7 +67,7 @@ faster-CPU VM. Expected latency points: ~35-39 of 40 depending on the judge mach
 | `r29_sim_batched_decode.md` | Scheduler simulation of a batched round (`tools/diag_traces.py`) | threshold 3 ~+1 point (Colab-like), ~+4.7 (fast CPU); high thresholds hurt Pressure (mode switches) | threshold 3 |
 | `r30_stage3_batched_decode_t4.md` | Stage 3 engine integration on the T4 (eager round) | exact (720 rows, 0 diffs) but 0.41-0.90x of graph singles (launch-bound) | graph-capture the round |
 | `r31_batched_decode_stress_ab.md` | Graph segments per B, tuned launch configs (114 configs, all exact), q/K/V row prep in graph; stress A/B seeds 2 and 3 | round B3 1.30x, B4 1.46x, B6 1.87x, B8 1.50x; seed 2 Burst 18.10 -> 18.65; seed 3 Pressure 18.83 -> 20.0; 40/40 replays exact, all guards pass, no fallback | adopted as default (`TC_BATCH=3`) |
-| `r33_batched_append_t4.md` | Branch batched-append: per-row KV/attention appends written inside the graphs (pointer-table Triton kernel); profile; stress A/B seeds 2/3 vs final-3dec | exact (both AV modes); B=8 round 81 -> 52 ms, host time halved; 40/40 exact, ratios up 16/19, scores capped; fast-CPU sim +0.05 (`batchedtab:` policy) | parked (pre-registered gate 4 needs >= +0.5) |
+| `r33_batched_append_t4.md` | (raw T4 data behind `r33_batched_append_decision.md`) Branch batched-append: per-row KV/attention appends written inside the graphs (pointer-table Triton kernel); profile; stress A/B seeds 2/3 vs final-3dec | exact (both AV modes); B=8 round 81 -> 52 ms, host time halved; 40/40 exact, ratios up 16/19, scores capped; fast-CPU sim +0.05 (`batchedtab:` policy) | parked (pre-registered gate 4 needs >= +0.5) |
 | `r34_batch_stage1_exact.md` | Parked branch batch-stage1 (fp32 AV staging default) with no env vars | 720 rows 0 diffs, oracle 0/8, selftest ok; B=8 3.04x; dense first_hit exact | parked, ready if the judge CPU is much faster |
 | `r35_pressure_gap_diagnosis.md` | Why some Pressure traces score < 20 (`stress.py --only --gaps`); repeat A/B on 3 borderline traces | run-to-run variance (r32's 1.48x/1.73x traces now 3.1x/4.0x); our worst gap = one heavy round + chunk; batch-stage1 -12% worst gap, no sub-cap in 18 replays | no change; final-3dec stays |
 | `r36_official_notebook_rehearsal.md` | OFFICIAL_RUN.ipynb run end to end on a fresh Colab T4 (Run all; download cell replaced) | embedded code = final-3dec (102/102 files); Burst 3.16x (20), Pressure 3.80x (20), all exact, guards pass | ready for the user's official run |
