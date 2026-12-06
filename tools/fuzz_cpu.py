@@ -65,10 +65,56 @@ def trace(rng, shape, vocab):
 ENVS = [("TC_BATCH", ["2", "3", "4", "8"]), ("TC_FOLLOW", ["0", "1"]), ("TC_FINAL_LOGITS", ["", "last"])]
 
 
+FAULTS = ["none", "none", "batched", "decode_graph", "chunk_graph", "both_graphs", "all_tiers"]
+
+
+class _Broken:
+    """A segment runner that returns wrong tokens and logits, so the warmup self-test must reject it."""
+    def __init__(self, real):
+        self.real = real
+
+    def run(self, ids, cache, need_logits=True):
+        am = self.real.run(ids, cache, need_logits=need_logits)
+        if am is None:
+            return None
+        self.logits = self.real.logits + 1
+        return (am + 1) % 512
+
+
+def inject(fault):
+    """Install a fault; returns an undo function."""
+    from twoclocks import batched_decode, graphs, selftest
+    undo = []
+    if fault == "batched":
+        real = batched_decode.BatchedDecoder.run
+        def broken(self, caches, toks):
+            am, logits = real(self, caches, toks)
+            return (am + 1) % 512, logits + 1
+        batched_decode.BatchedDecoder.run = broken
+        undo.append(lambda: setattr(batched_decode.BatchedDecoder, "run", real))
+    elif fault in ("decode_graph", "chunk_graph", "both_graphs"):
+        lens = {"decode_graph": (1,), "chunk_graph": (128,), "both_graphs": (1, 128)}[fault]
+        real_get = graphs.get_runner
+        graphs.get_runner = lambda m, L, eager=False, fused=frozenset(), **kw: (
+            _Broken(real_get(m, L, eager, fused, **kw)) if L in lens else real_get(m, L, eager, fused, **kw))
+        undo.append(lambda: setattr(graphs, "get_runner", real_get))
+        os.environ["TC_EXECUTOR"] = "fast-eager"
+        undo.append(lambda: os.environ.pop("TC_EXECUTOR", None))
+    elif fault == "all_tiers":
+        real_st = selftest.fast_selftest
+        def boom(*a, **k):
+            raise RuntimeError("injected self-test failure")
+        selftest.fast_selftest = boom
+        undo.append(lambda: setattr(selftest, "fast_selftest", real_st))
+    return lambda: [u() for u in reversed(undo)]
+
+
 def run_case(seed):
     rng = random.Random(seed)
     shape = SHAPES[seed % len(SHAPES)]
     env = {k: rng.choice(v) for k, v in ENVS}
+    variant = rng.choice(["optimized", "optimized", "optimized", "ablation"])
+    fault = rng.choice(FAULTS)
     grow = rng.choice([None, 1, 3])
     for k, v in env.items():
         if v:
@@ -85,16 +131,20 @@ def run_case(seed):
     reqs = trace(rng, shape, 512)
     pressure = any(r.get("steady") for r in reqs)
     oracle = {r["request_id"]: oracle_tokens(model, r["prompt_ids"], r["output_tokens"], device="cpu") for r in reqs}
-    out = dict(seed=seed, shape=shape, env=env, grow=grow, n=len(reqs))
+    out = dict(seed=seed, shape=shape, env=env, grow=grow, n=len(reqs), variant=variant, fault=fault)
+    undo = inject(fault)
     try:
-        eng = variants.make_variant(ctx_for(model), "optimized")
+        variants._SELFTEST.clear()
+        eng = variants.make_variant(ctx_for(model), variant)
         rec = driver.run_replay(eng, reqs, pressure=pressure, time_limit_s=300)
         bad = [k for k in oracle if rec["token_ids"][k] != oracle[k]]
-        out.update(ok=not bad, bad=bad, executor=eng.counters.get("executor"),
+        out.update(ok=not bad, bad=bad, executor=eng.counters.get("executor"), selftest=str(eng.counters.get("fast_selftest"))[:120],
                    batched_rounds=eng.counters.get("batched_rounds"), follower=eng.counters.get("follower_tokens"))
     except Exception as exc:
         out.update(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:300]), tb=traceback.format_exc()[-800:])
     finally:
+        undo()
+        variants._SELFTEST.clear()
         if grow:
             importlib.reload(lean)
     return out
