@@ -16,11 +16,11 @@ from test_engine import tiny_model, ctx_for  # noqa: E402
 from twoclocks import driver  # noqa: E402
 from twoclocks.model import oracle_tokens  # noqa: E402
 
-SHAPES = ["oscillate", "same_prompt", "one_token", "long_ctx", "burst", "staggered", "pressure", "mixed"]
+SHAPES = ["oscillate", "same_prompt", "one_token", "long_ctx", "burst", "staggered", "pressure", "mixed", "limits", "fractional"]
 
 
 def trace(rng, shape, vocab):
-    base = [rng.randrange(1, vocab) for _ in range(700)]
+    base = [rng.randrange(1, vocab) for _ in range(800)]
     reqs = []
     def add(p, out, t, **kw):
         reqs.append(dict(request_id="r%d" % len(reqs), arrival_ms=t, prompt_ids=p, output_tokens=out, **kw))
@@ -48,6 +48,13 @@ def trace(rng, shape, vocab):
             add([rng.randrange(1, vocab) for _ in range(rng.randint(4, 40))], rng.randint(6, 14), 0, steady=True)
         for i in range(rng.randint(2, 5)):
             add(base[:rng.randint(50, 300)], rng.randint(1, 6), rng.choice([0, 5, 30]))
+    elif shape == "limits":           # contract limits: prompts up to 768, outputs up to 64, 8 active
+        for i in range(8):
+            add(base[:rng.choice([768, 767, 640, 1])], rng.choice([64, 63, 1, 33]), rng.choice([0, 0, 0.5]))
+    elif shape == "fractional":       # fractional and equal arrival times, as in Streaming Pressure
+        for i in range(rng.randint(3, 9)):
+            add([rng.randrange(1, vocab) for _ in range(rng.randint(1, 90))], rng.randint(1, 20),
+                rng.choice([0.0, 0.25, 0.25, 1.5, 7.125, 7.125]))
     else:
         for i in range(rng.randint(1, 10)):
             L = rng.choice([1, 2, 5, 64, 128, 129, 300])
