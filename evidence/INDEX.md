@@ -17,6 +17,7 @@ ship commit (tag `final-3dec-b`; before 3 Dec: `final-2dec-b`).
 | `r32_final_reverify_batch_default.md` | Ship `final-3dec` defaults on a fresh T4: batched check, first_hit (sparse + dense, 90 batched rounds), practice x3, stress seeds 12-13 | all exact, every guard passes, selftest ok on fast/batch; seeds Burst 20.0 / 19.87, Pressure 19.45 / 18.95 | ship |
 | `r38_ship_on_kaggle.md` | Ship final-3dec-b on a Kaggle T4: batched check, 6 edge cases, dense first_hit, stress seeds 14-15 | 26/26 exact, 0 guard failures, fast/batch + selftest ok; seeds Burst 20.0 / 19.93, Pressure 20.0 / 20.0 | exact on a second machine type |
 | `r39_batch_edges_colab.md` | Colab T4: 6 batched-decode edge cases (decoder-count flips, 8 at max context, shared prefixes, buffer growth every step, follower mode, last-row logits) + stress seed 16 | all exact, 0 guard failures, fast/batch + selftest ok; seed 16 mean score 20.0 both families | exact on the newest path's edges |
+| `r40_replay_leak_seed17.md` | Colab T4: 30 back-to-back replays in one process (fresh engine each) + stress seed 17 | 30/30 exact, 0 engines alive, tensor and CUDA memory growth 0; seed 17: 10/10 exact, guards pass, mean 20.0 both families | no state survives a replay |
 
 ## Speed mechanisms (adopted)
 
