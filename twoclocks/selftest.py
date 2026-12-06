@@ -6,6 +6,7 @@ prompts (seeded token ids, never request data). Covers:
   - a 256-token prompt: a non-final chunk, then a FULL 128-token final chunk;
   - a 145-token prompt (final chunk of 17 after past) and a 20-token prompt (first chunk of 20):
     both run the per-length partial-chunk graph runners;
+  - a 768-token prompt with 64 decodes (the deepest context a request can reach);
   - decodes after each prompt (70 after the first: crosses the cached-attention buffer growth),
     the final KV caches, and a cache restored from a prefix snapshot.
 Only logits that are ever used are compared: final prefill chunks and decodes.
@@ -63,7 +64,7 @@ def _one(model, device, ex, prompt, tag, n_decode: int = 4):
 
 @torch.inference_mode()
 def _batched_check(model, device, ex, rng) -> str:
-    """Batched decode (B = 3 and 8): every row's logits must equal the provided model's single-request decode
+    """Batched decode (B = 3 and 8 for 3 steps, then B = 4..7 for one step each): every row's logits must equal the provided model's single-request decode
     of that request, for 3 steps, on requests with different prompt lengths (different positions / caches)."""
     from .engine import Req
     vocab = min(int(model.config.vocab_size), 150_000)
@@ -94,6 +95,17 @@ def _batched_check(model, device, ex, rng) -> str:
                     return f"fail:batched:B{B}:step{step}:row{i}"
                 nxt.append(int(torch.argmax(a[0, -1])))
             toks = nxt
+    # every other batch size the engine can run (each has its own captured graph segments): one step each,
+    # on the first B rows of the B=8 set; rows not stepped keep their caches and next tokens
+    for B in (4, 5, 6, 7):
+        am = ex.run_batched(reqs[:B], toks[:B])
+        got = ex.last_logits
+        for i in range(B):
+            a = model(input_ids=torch.tensor([[toks[i]]], dtype=torch.long, device=device), past_key_values=refs[i],
+                      use_cache=True).logits
+            if not torch.equal(a[0, -1], got[i]) or int(am[i]) != int(torch.argmax(a[0, -1])):
+                return f"fail:batched:B{B}:row{i}"
+            toks[i] = int(torch.argmax(a[0, -1]))
     return "ok"
 
 
@@ -107,8 +119,9 @@ def fast_selftest(model, device, make_executor) -> str:
     # p256: full final chunk (128-graph); p145: partial final chunk 17 after past (per-length graph);
     # p20: a first chunk of 20 tokens (per-length graph, no past)
     # p228: final chunk of 100 after past (lean path); p90: first chunk of 90 (lean path)
+    # p768: the longest prompt the contract allows, then 64 decodes: deepest context (832) and KV buffer growth
     for n, tag, nd in ((300, "p300", DEC_ATTN_GROW + 6), (256, "p256", 4), (145, "p145", 4), (20, "p20", 4),
-                       (228, "p228", 4), (90, "p90", 4)):
+                       (228, "p228", 4), (90, "p90", 4), (768, "p768", 64)):
         res = _one(model, device, ex, [rng.randrange(vocab) for _ in range(n)], tag, nd)
         if res != "ok":
             return res
