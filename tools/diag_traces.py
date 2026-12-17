@@ -47,8 +47,23 @@ class BatchedRoundSim:
 
     name = "batched"
 
-    def __init__(self, threshold: int, tune_scale: float = 1.0):
-        self.T, self.s = threshold, tune_scale
+    def __init__(self, threshold: int, tune_scale: float = 1.0, table: dict | None = None):
+        self.T, self.s, self.table = threshold, tune_scale, table
+
+    def round_ms(self, decs):
+        """Measured table (batchedtab:): T4 round wall per B from probes/batched_decode_check.py, linear
+        interpolation between measured B, plus the context term per row (attention grows with context)."""
+        B = len(decs)
+        ks = sorted(self.table)
+        if B <= ks[0]:
+            base = self.table[ks[0]]
+        elif B >= ks[-1]:
+            base = self.table[ks[-1]] + (B - ks[-1]) * (self.table[ks[-1]] - self.table[ks[-2]]) / (ks[-1] - ks[-2])
+        else:
+            lo = max(k for k in ks if k <= B)
+            hi = min(k for k in ks if k >= B)
+            base = self.table[lo] if lo == hi else self.table[lo] + (B - lo) * (self.table[hi] - self.table[lo]) / (hi - lo)
+        return base + sum(4.0 * r.cache.n / 1000 for r in decs)
 
     def pick_admit(self, queue, eng):
         return queue[0]
@@ -57,8 +72,11 @@ class BatchedRoundSim:
         decs = [r for r in eng.active if r.decoding and r.out]
         if len(decs) >= self.T:
             B = len(decs)
-            ms = (12.4 * (3.1 + 0.057 * (B - 1)) + 2.4 * (1 + (B - 1) / 7)) * self.s
-            ms += sum(3.0 + 4.0 * r.cache.n / 1000 for r in decs)
+            if self.table:
+                ms = self.round_ms(decs)
+            else:
+                ms = (12.4 * (3.1 + 0.057 * (B - 1)) + 2.4 * (1 + (B - 1) / 7)) * self.s
+                ms += sum(3.0 + 4.0 * r.cache.n / 1000 for r in decs)
             clock = eng.model.clock
             clock.t += ms / 1000
             saved = eng.model.c
@@ -137,6 +155,10 @@ def policy_factory(name):
         T = int(parts[0])
         scale = float(parts[1]) if len(parts) > 1 else 1.0
         return lambda: BatchedRoundSim(T, scale)
+    if name.startswith("batchedtab:"):                    # batchedtab:T:2=34.4/3=42.4/4=42.9/6=61.1/8=81.3
+        _, T, tab = name.split(":")
+        table = {int(k): float(v) for k, v in (kv.split("=") for kv in tab.split("/"))}
+        return lambda: BatchedRoundSim(int(T), 1.0, table)
     if name.startswith("batchedm:"):            # batchedm:T,b2,b3,b4,b6,b8 (measured round ms; singles 17.85 ms)
         v = [float(x) for x in name.split(":")[1].split(",")]
         times = dict(zip((2, 3, 4, 6, 8), v[1:6]))
