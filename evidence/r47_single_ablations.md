@@ -24,3 +24,5 @@ Measured effects: batched decode off -> Burst p95 TTFT +67%, Pressure p95 worst 
 Burst p95 TTFT +8%, Pressure p95 TTFT +6%, Pressure p95 worst gap -6% (94.8 vs 100.4 ms; prefix reuse lowers
 TTFT but the worst steady gap is slightly higher with it on this trace). Kaggle development measurement; the
 Colab notebook 06_colab/EXTRA_ABLATIONS.ipynb repeats it on a Colab T4.
+
+Figure and CSV: `r47_single_ablations/figures/ablations.png`, `ablations.csv` (made by `python tools/ablation_figure.py --runs evidence/r47_single_ablations --out evidence/r47_single_ablations/figures`; after `python tools/ablations.py` on a new machine, `python tools/ablation_figure.py` reads results/ and writes results/figures/).
