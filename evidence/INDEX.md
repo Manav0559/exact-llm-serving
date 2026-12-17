@@ -3,7 +3,7 @@
 One line per experiment: what was tested, the key measured number, and the decision. All GPU runs used a
 Tesla T4 (Colab for r1-r6, Kaggle from r7 onward) with torch 2.12.0+cu126 and transformers 5.15.1.
 Kaggle runs are development measurements; the official practice numbers come from a Colab run of the
-ship commit (tag `final-3dec`; before 3 Dec: `final-2dec-b`).
+ship commit (tag `final-7dec-a`; earlier ship tags: `final-3dec-c`, `final-3dec-b`, `final-3dec`, `final-2dec-b`).
 
 ## Exactness (what keeps every token identical)
 
@@ -71,3 +71,5 @@ faster-CPU VM. Expected latency points: ~35-39 of 40 depending on the judge mach
 | `r42_official_notebook_rehearsal_c.md` | Rehearsal of OFFICIAL_RUN.ipynb rebuilt from final-3dec-c on a fresh Colab T4 | Burst 3.12x (20), Pressure 3.38x (20), all exact, guards pass; ablation ~1.03x | official notebook ready |
 | `r43_stress_seeds19_20.md` | Stress seeds 19 and 20 (20 random traces) on final-3dec-c, Colab T4 | 20/20 exact (opt and base), guards pass; Burst 19.26/20.0, Pressure 20.0/20.0 | no change |
 | `r44_selftest_budget.md` | Self-test time budget (240 s, then solo) and graph cleanup after OOM; injected failures on a Colab T4 | normal path unchanged (fast/batch, ok); budget->solo and OOM->next tier both exact; stress seed 21 10/10 exact, guards pass | adopt, tag final-7dec-a |
+| `r46_live_check.md` | Live-check rehearsal (tools/live_check.py --baseline) on the ship code, Kaggle T4 | burst_mini p95 TTFT 87.9 vs 167.1 ms; pressure_mini worst gap 90.7 vs 231.2 ms; all optimized outputs exact | live check ready |
+| `r47_single_ablations.md` | Single-mechanism ablations (TC_ABLATE=batch, prefix), both public workloads, 3 trials, Kaggle T4 | batch off: Burst p95 TTFT 2207 -> 3695 ms, Pressure gap 97 -> 170 ms; prefix off: Burst TTFT 2275 -> 2449 ms, Pressure gap 100.4 -> 94.8 ms; all exact | report evidence (controlled comparison) |
