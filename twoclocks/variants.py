@@ -35,6 +35,27 @@ FALLBACK_TIERS = tuple(f + g + a + bt for f in ("", "/nofused")
                        for a in ("", "/nodecattn/nokvbuf") for bt in ("", "/nobatch"))
 
 
+# Total time the warmup self-test may spend trying tiers (T4: first tier ~32 s incl. compile, later ~10 s);
+# when it is used up the Transformers path ("solo", the reference computation) is used. Start limit is 600 s.
+SELFTEST_BUDGET_S = 240.0
+
+
+def _free_graphs(model) -> None:
+    """After an out-of-memory error, drop captured segment graphs (and their memory pools) so the next tier
+    starts from free memory; graphs are re-captured on demand. The lean weights view is kept."""
+    from . import graphs
+    for k in [k for k in graphs._CACHE if k[0] == id(model) and k[1] != "lean"]:
+        del graphs._CACHE[k]
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def checked_executor(model, device, executor: str) -> tuple[str, str]:
     """Run the bit-identity self-test once per process for fast executors, tier by tier
     (FALLBACK_TIERS); use the first tier that passes, or the Transformers path ("solo") if none does.
@@ -48,12 +69,19 @@ def checked_executor(model, device, executor: str) -> tuple[str, str]:
         from .engine import build_executor
         from .selftest import fast_selftest
         fails, chosen = [], "solo"
+        budget = float(os.environ.get("TC_SELFTEST_BUDGET_S", SELFTEST_BUDGET_S))
+        t0 = time.monotonic()
         for tier in FALLBACK_TIERS:
             spec = executor + tier
+            if fails and time.monotonic() - t0 > budget:   # keep warmup inside the start limit: go to "solo"
+                fails.append(f"budget:{budget:.0f}s")
+                break
             try:
                 res = fast_selftest(model, device, lambda: build_executor(model, device, spec))
             except Exception as ex:        # an error disables this tier only
                 res = f"fail:error:{type(ex).__name__}"
+                if "OutOfMemory" in type(ex).__name__:
+                    _free_graphs(model)
             if res == "ok":
                 chosen = spec
                 break

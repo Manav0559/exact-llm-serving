@@ -573,6 +573,63 @@ def test_batched_segment_runner_eager_matches_eager_decoder():
             toks = [int(torch.argmax(x)) for x in rows]
 
 
+def test_selftest_budget_falls_back_to_solo():
+    """If the fast path fails and the self-test time budget is used up, the remaining tiers are skipped and the
+    Transformers path ("solo") is used; replays stay exact. The first tier is always tried."""
+    import os
+    from twoclocks import selftest, variants
+    from twoclocks.variants import make_variant
+    real = selftest.fast_selftest
+    calls = []
+
+    def failing(model, device, build):
+        calls.append(1)
+        return "fail:injected"
+    model = tiny_model(75)
+    os.environ["TC_SELFTEST_BUDGET_S"] = "0"
+    selftest.fast_selftest = failing
+    try:
+        variants._SELFTEST.clear()
+        e = make_variant(ctx_for(model), "optimized")
+        assert len(calls) == 1, calls
+        assert e.counters["executor"] == "solo", e.counters
+        assert "budget:0s" in e.counters["fast_selftest"] and e.counters["fast_selftest"].endswith("using solo"), e.counters
+        check_exact(model, envelope_trace(random.Random(76), False), lambda: make_variant(ctx_for(model), "optimized"))
+    finally:
+        selftest.fast_selftest = real
+        os.environ.pop("TC_SELFTEST_BUDGET_S", None)
+        variants._SELFTEST.clear()
+
+
+def test_selftest_oom_frees_graphs_and_continues():
+    """An out-of-memory error in one tier drops captured graphs and the next tier is tried."""
+    import os
+    import torch
+    from twoclocks import graphs, selftest, variants
+    from twoclocks.variants import make_variant
+    real = selftest.fast_selftest
+    n = []
+
+    def oom_once(model, device, build):
+        n.append(1)
+        if len(n) == 1:
+            graphs._CACHE[(id(model), 999)] = object()
+            raise torch.cuda.OutOfMemoryError("injected")
+        return real(model, device, build)
+    model = tiny_model(77)
+    selftest.fast_selftest = oom_once
+    try:
+        variants._SELFTEST.clear()
+        e = make_variant(ctx_for(model), "optimized")
+        assert (id(model), 999) not in graphs._CACHE
+        assert e.counters["fast_selftest"].startswith("fast/batch=fail:error:OutOfMemoryError"), e.counters
+        assert e.counters["executor"] == "fast/batch/nobatch", e.counters
+        check_exact(model, envelope_trace(random.Random(78), False), lambda: make_variant(ctx_for(model), "optimized"))
+    finally:
+        selftest.fast_selftest = real
+        variants._SELFTEST.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
