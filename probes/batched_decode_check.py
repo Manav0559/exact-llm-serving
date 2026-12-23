@@ -1,11 +1,14 @@
-"""T4 check (Stage 3): exact batched decode in the engine.
+"""Is a batched decode round bit-identical to single decodes, and how much faster is it?
 
-1. Bitwise: FastExecutor with the batched decoder vs per-request single decodes (graph path), B = 2..8,
-   prompts of different lengths, 40 steps: every row's logits identical; tokens equal the Transformers oracle.
-2. Engine selftest with TC_BATCH=3 (batched tier must pass on this machine).
-3. Timing: one batched decode round for B requests vs B single decodes (synchronized wall ms), B = 2..8.
+1. Bitwise: batched rounds vs per-request single decodes (graph path) for B = 2, 3, 5, 8, prompts of
+   different lengths, 40 steps: every row's logits identical; tokens of two requests per B equal the oracle.
+2. Engine self-test with TC_BATCH=3 (the batched tier must pass on this machine).
+3. Timing: one batched round for B requests vs B single decodes (synchronized wall ms), B = 2, 3, 4, 6, 8.
 
-  python probes/batched_decode_check.py       # prints BD lines (JSON)
+  python probes/batched_decode_check.py          # needs a T4; prints BD lines (JSON)
+
+Results: evidence/r31_batched_decode_stress_ab.md, r32, r38 (adopted version); r30 (first, slower version);
+r33 and r34 (parked branches).
 """
 import json
 import os

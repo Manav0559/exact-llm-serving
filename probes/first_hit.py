@@ -1,11 +1,14 @@
-"""T4 check: does any first-time cost (Triton compile/specialization, cuBLAS heuristics, allocator growth)
-land inside a timed replay? In one fresh process, as the judge does: make_engine + driver.warmup, then
-replay the same trace twice with fresh engines. Requests arrive 400 ms apart so each TTFT is its own
-prefill. Prompt lengths are chosen so final chunks hit lean-path lengths (64..127, not multiples of 16),
-graph-path partial lengths, full chunks and 1-token prompts. A first-hit cost shows up as replay-1 TTFT
-much larger than replay-2 TTFT for the same request.
+"""Does any first-time cost (Triton compile, cuBLAS heuristics, allocator growth) land inside a timed replay?
 
-  TC_EXECUTOR=fast/fused python probes/first_hit.py     # prints FH lines (JSON)
+In one fresh process, as the judge does: make_engine + driver.warmup, then the same trace twice with fresh
+engines. Requests arrive 400 ms apart, so each TTFT is its own prefill. The prompt lengths cover lean-path final
+chunks (64..127), graph-path partial chunks, full chunks and one-token prompts. A first-time cost shows as a
+replay-1 TTFT much larger than the replay-2 TTFT of the same request.
+
+  python probes/first_hit.py                     # needs a T4; prints FH lines (JSON)
+  FH_GAP_MS=0 FH_OUT=40 python probes/first_hit.py    # all requests at once: many batched decode rounds
+
+Results: evidence/r32_final_reverify_batch_default.md, r38 (with batched decode); r14, r17, r20_logits (before).
 """
 import json
 import os
@@ -13,8 +16,6 @@ import random
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from twoclocks import driver  # noqa: E402

@@ -1,15 +1,17 @@
-"""T4 edge cases aimed at exact batched decode (the newest code path), on the shipped engine.
+"""Does exact batched decode stay exact on the traces most likely to break it?
 
-Each case: oracle check of every request, baseline + optimized replays, judge-style score, guards, peak memory,
-batched-round counters. Cases:
+Each case runs the baseline and the optimized engine, checks every request against the oracle, and reports
+the judge-style score, guards, peak memory and batched-round counters. Cases:
   flip23       : 2 long decoders + short requests arriving every 30 ms, so the decoder count flips 2 <-> 3+ often
   max_ctx8     : 8 requests with 768-token prompts and 64 outputs at t=0 (8 decoders at maximum context)
   prefix_batch : 12 requests sharing a 512-token prefix with different suffixes (prefix reuse inside batched rounds)
-  grow_small   : max-mix trace with KV_GROW = DEC_ATTN_GROW = 1 (buffer growth on nearly every batched step)
+  grow_small   : mixed prompt lengths with KV_GROW = DEC_ATTN_GROW = 1 (buffer growth on nearly every batched step)
   follow_batch : TC_FOLLOW=1 with repeated prompts among batched decoders
-  last_logits  : TC_FINAL_LOGITS=last with 10 decoders (the other logits convention, oracle switched too)
+  last_logits  : TC_FINAL_LOGITS=last with 10 requests (the other logits convention, oracle switched too)
 
-  python probes/batch_edges.py               # prints BE lines (JSON)
+  python probes/batch_edges.py [case ...]        # needs a T4; prints BE lines (JSON)
+
+Result: evidence/r39_batch_edges_colab.md
 """
 import json
 import os

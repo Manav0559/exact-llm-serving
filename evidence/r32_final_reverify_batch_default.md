@@ -30,7 +30,7 @@ rows' cache appends (pure copies, exact), fewer per-row launches.
 
 ## Practice (tools/practice.py, 3 trials, defaults) -> results/practice.json on the Colab machine
 
-| workload | baseline (3 trials) | optimized | ablation | ratio baseline/optimized |
+| workload | baseline (3 trials) | optimized | ablation | baseline/optimized (means of the trials) |
 |---|---|---|---|---|
 | Burst p95 TTFT (ms) | 8609.8 / 8263.2 / 8794.5 | 2552.9 / 2401.4 / 2395.8 | 7543.8 / 7946.3 / 7989.7 | ~3.5x |
 | Pressure p95 worst gap (ms) | 433.6 / 448.7 / 345.1 | 152.7 / 110.3 / 116.4 | 458.6 / 417.3 / (3rd) | ~3.2x |

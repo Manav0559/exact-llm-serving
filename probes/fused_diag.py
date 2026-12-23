@@ -1,5 +1,13 @@
-"""T4 diagnostic for fused-kernel mismatches: print the inputs of every RoPE mismatch (fp16 bit patterns)
-and classify rsqrt mismatches by input range. Also time each fused op family separately (decode, ABBA)."""
+"""What are the rsqrt and RoPE differences that probes/fused_check.py counts?
+
+Reports the bit range of the rsqrt inputs that differ, then replays the same RoPE batches and prints the fp16
+bit patterns of every value that differs (at most 30).
+
+  python probes/fused_diag.py                    # needs a T4; prints FD lines (JSON)
+
+Result: evidence/r10_r11_fused_partial.md, section "Diagnostic tc-r12-fdiag" (rsqrt: subnormal inputs only,
+which RMSNorm never produces; RoPE: no value differs, only strides).
+"""
 import json
 import sys
 from pathlib import Path
@@ -33,7 +41,7 @@ def main():
     idx = bad.nonzero().flatten()
     out("rsqrt_low_range", diffs=int(bad.sum()), min_bits=hex(int(idx.min())) if idx.numel() else None,
         max_bits=hex(int(idx.max())) if idx.numel() else None, smallest_normal_bits=hex(0x00800000))
-    # rope: replay the same batches as fused_check.check_rope, print mismatches
+    # rope: the same batches as fused_check.check_rope (same seed)
     gen = torch.Generator(device="cuda").manual_seed(2)
     allh = torch.arange(0, 1 << 16, dtype=torch.int32, device="cuda").to(torch.int16).view(torch.float16)
     finite = allh[torch.isfinite(allh)]

@@ -1,16 +1,25 @@
 """CUDA-graph segment runner for single-request forwards of a fixed length L (bit-identical to Transformers).
 
-L=1   : decode steps.
-L=128 : full prefill chunks (a partial last chunk runs the lean eager path instead).
+A CUDA graph records a fixed list of GPU kernels once and then launches all of them with one call, which
+lowers the launch cost on the CPU. The recorded kernels always read and write the same
+memory, so shapes must be fixed, inputs are copied into static buffers, and outputs are overwritten by the
+next replay.
+
+L=1    : decode steps.
+L=2-63 : partial final prefill chunks, one runner per exact length (engine.PARTIAL_GRAPH_LENS).
+L=128  : full prefill chunks.
+Partial chunks of 64-127 tokens run the lean eager path instead.
 
 A forward is split at every attention call:
 
   G0      : embedding, RoPE for the positions, layer-0 norm + q/k/v projections + RoPE
-  eager_i : KV append (torch.cat, as DynamicCache does) + SDPA, with the Transformers call pattern:
+  eager_i : KV append (append_kv, or torch.cat when kv_buf is off) + attention, with the Transformers
+            call pattern (decode uses cached_decode_attention instead when dec_attn is on):
               L=1 or first chunk (no past)  -> no mask, enable_gqa=True, is_causal=(L>1)
               chunk with past               -> bool causal mask [1,1,L,kv], repeat_kv, is_causal=False
   G_{i+1} : layer-i o_proj + residual + norm + MLP + residual, then layer-(i+1) norm + q/k/v + RoPE
-  G_last  : ... + final norm + lm_head on all L rows + argmax of the last row (lowest id among maxima)
+  G_last  : ... + final norm + lm_head on all L rows (only the last row if last_only) + argmax of the last
+            row (lowest id among maxima)
 
 Fixed shapes per segment, so each is captured once per process and replayed. The same kernels run on
 the same values; only the launch path changes. Attention stays eager because its KV length varies.
@@ -22,12 +31,15 @@ import torch.nn.functional as F
 
 from .lean import LeanQwen2, _repeat_kv, _rotate_half, append_kv, cached_chunk_kv, cached_decode_attention
 
+# Per process: (id(model), L, eager, fused[, True if last_only]) -> SegmentRunner; also (id(model), "lean")
+# -> the shared LeanQwen2.
 _CACHE: dict[tuple, "SegmentRunner"] = {}
 
 
 def get_runner(model, L: int, eager: bool = False, fused: frozenset = frozenset(),
                last_only: bool = False) -> "SegmentRunner":
-    """Graphs hold no request state, so one capture per (model, L, fused) is reused across fresh engines.
+    """Graphs hold no request state, so one capture per (model, L, fused, last_only) is reused across fresh
+    engines.
     eager=True runs the same segment code without CUDA graphs (CPU tests of the runner logic).
     fused = the fused elementwise ops (twoclocks/fused.py) captured instead of the eager ones."""
     key = (id(model), L, eager, fused) + ((True,) if last_only else ())
@@ -39,10 +51,18 @@ def get_runner(model, L: int, eager: bool = False, fused: frozenset = frozenset(
 
 
 def get_graph_decoder(model) -> "SegmentRunner":
+    """The decode (L=1) runner with the default options."""
     return get_runner(model, 1)
 
 
 class SegmentRunner:
+    """The n+1 graph segments of one forward of L tokens, with their static input and output buffers (n = number
+    of layers). The buffers hold the last forward's values, but every forward overwrites them before reading,
+    so nothing passes from one request to the next.
+
+    run() returns self.argmax itself, not a copy: clone it if it must survive the next run (same for
+    self.logits)."""
+
     def __init__(self, lean: LeanQwen2, L: int, eager: bool = False, fused: frozenset = frozenset(),
                  last_only: bool = False):
         self.l, self.L, self.eager, self.fused = lean, L, eager, fused
@@ -68,6 +88,7 @@ class SegmentRunner:
             self._capture()
 
     def _pre(self, i, h):
+        """First part of layer i, up to attention: norm, q/k/v projections, RoPE."""
         lw = self.l.layers[i]
         x = self.l._rms(h, lw[0], self.fused)
         shape = (1, self.L, -1, self.l.hd)
@@ -79,12 +100,15 @@ class SegmentRunner:
         return q, k, v
 
     def _post(self, i, h_res, o):
+        """Rest of layer i after attention: o_proj, residual add, norm, MLP, residual add."""
         lw = self.l.layers[i]
         h = h_res + F.linear(o, lw[7])
         x = self.l._rms(h, lw[8], self.fused)
         return h + F.linear(self.l._act(F.linear(x, lw[9]), F.linear(x, lw[10]), self.fused), lw[11])
 
     def _seg(self, i):
+        """The operations of segment i (see the module docstring). Outputs are stored on self, which keeps their
+        memory alive: replays write into the same tensors, and later segments read them."""
         n = self.n
         if i == 0:
             h = F.embedding(self.ids, self.l.embed)
@@ -106,6 +130,8 @@ class SegmentRunner:
 
     @torch.inference_mode()
     def _capture(self):
+        """Record all segments. Each one first runs twice without recording, on a side stream, so that first-use
+        work is done before the capture. The segments share one memory pool."""
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
@@ -123,7 +149,10 @@ class SegmentRunner:
     @torch.inference_mode()
     def run(self, ids, cache, need_logits: bool = True):
         """One forward of exactly L tokens for one request; updates `cache`; returns device argmax.
-        need_logits=False (non-final prefill chunk): stop after the last layer's KV append, return None."""
+        need_logits=False (non-final prefill chunk): stop after the last layer's KV append, return None.
+        Loop: replay segment i (gives q, k, v of layer i), then append to the KV cache and run attention
+        eagerly, because their size depends on the cache length, then copy the result into the static
+        input buffer of segment i+1."""
         layers = cache.layers
         past = cache.get_seq_length()
         L = self.L

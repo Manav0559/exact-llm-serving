@@ -1,6 +1,6 @@
-"""Check an official-run results folder before it is committed.
+"""Check a results folder: complete files, pinned environment, exact outputs, scores recomputed from the trials.
 
-  python3 tools/check_results.py [results_dir]        (default: results/)
+  python tools/check_results.py [results_dir]    # CPU only, no packages needed; default: results/
 
 Checks, each printed as PASS / WARN / FAIL:
   1. files: practice.json, summary.json and traces.json exist and parse;
@@ -8,8 +8,8 @@ Checks, each printed as PASS / WARN / FAIL:
   3. per family (burst, pressure): every optimized and ablation trial is exact (exact_fraction 1.0); the score is
      recomputed from the per-trial numbers with the judge-style rule (median p95 latency ratio, makespan guard and
      TTFT guard at 1.25x, score = 20 * min(1, ratio / 2)) and must match summary.json;
-  4. the optimized ratio is compared with the earlier T4 runs in evidence/ (r42, r45, r47: burst 3.2-3.8x,
-     pressure 3.0-3.4x); a ratio outside 2.4-4.5x is a WARN to look at, not a failure;
+  4. the optimized ratio is compared with the earlier T4 practice runs of the batched engine in evidence/ (r36, r37,
+     r42, r45, r47: burst 3.1-3.7x, pressure 2.7-3.8x); a ratio outside 2.4-4.5x is a WARN to look at, not a failure;
   5. if CHECK_FORBIDDEN is set (comma-separated words), no file mentions any of them.
 Exit code 1 if any check FAILs; a WARN is something to look at, not a broken run.
 """
@@ -21,7 +21,7 @@ from statistics import median
 
 ROOT = Path(__file__).resolve().parent.parent
 TORCH, TRANSFORMERS = "2.12.0+cu126", "5.15.1"
-EXPECTED = {"burst": (3.2, 3.8), "pressure": (3.0, 3.4)}     # optimized ratio on earlier T4 runs
+EXPECTED = {"burst": (3.1, 3.7), "pressure": (2.7, 3.8)}     # optimized ratio on earlier T4 runs (evidence/)
 PLAUSIBLE = (2.4, 4.5)
 FORBIDDEN = tuple(w.strip().lower() for w in os.environ.get("CHECK_FORBIDDEN", "").split(",") if w.strip())
 

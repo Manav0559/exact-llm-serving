@@ -1,12 +1,16 @@
-"""Batched GEMV kernels that reproduce cuBLAS's M=1 fp32 summation order for every row (Stage 2 of the exact
-batched-decode study; orders from evidence/r26_fprev_stage1.md, CPU reference twoclocks/batched_gemv.py).
+"""Batched GEMV kernels that reproduce cuBLAS's M=1 fp32 summation order for every row
+(orders from evidence/r26_fprev_stage1.md and r27; CPU reference: twoclocks/batched_gemv.py).
+
+M=1 means one input row, which is what a single-request decode gives every Linear. cuBLAS spreads each dot
+product over several threads ("lanes"), each with its own partial sum, and then combines the lanes. Copying
+the lane layout and the way the lanes are combined is what makes the result bit-identical.
 
 Each program owns BLOCK_N output columns and ALL B input rows, so every weight element is read once per
 batch instead of once per request. The accumulation mirrors cuBLAS exactly:
 
   gemvx:L (k/v/down_proj L=32, lm_head L=8): lane l sums x[l]w[l], x[l+L]w[l+L], ... sequentially; then the
          shuffle-down tree lane l += lane l+16, +8, +4, +2, +1 (done with reshape / split / add, not tl.sum).
-  gemv2T (q_proj on the T4):   16 lanes, K in segments of 512; per segment lane l sums s*512+l, +16, ...
+  gemv2T (q/o/gate/up_proj):   16 lanes, K in segments of 512; per segment lane l sums s*512+l, +16, ...
          from a fresh accumulator; per lane (seg0 + seg1) + seg2 ...; then the 16 lane sums are added strictly
          in lane order.
   bias:  y = fp16(fp32(root) + fp32(bias))  ("post32", measured on the T4 for both families).
@@ -15,9 +19,10 @@ fp16 x fp16 products are exact in fp32 and FMA contraction is disabled, so each 
 the same order as cuBLAS. Known edge: an accumulator starting at +0 turns a root of -0 into +0 (cuBLAS may
 keep -0); only an all-zero dot product can hit it.
 
-Which family a given Linear uses is decided per shape by the T4 profiler guard (evidence r25/r26); the
-engine must only use these kernels for shapes verified bit-exact against F.linear on the T4
-(probes/batched_gemv_check.py), with its own self-test fallback.
+Which family a Linear uses is a fixed table (QWEN_DECODE_FAMILY), measured on the T4. The orders hold for the
+tested cuBLAS build (12.6.4.1), GPU and shapes only (evidence/r26_fprev_stage1.md), so a Linear may be added
+only after probes/batched_gemv_check.py shows it bit-exact against F.linear. At run time the guard is the
+warmup self-test: if a batched row differs, the "/nobatch" fallback tier is used.
 """
 from __future__ import annotations
 
@@ -31,6 +36,10 @@ except Exception:
     HAVE_TRITON = False
 
 
+# Kernel parameters: BB = rows computed (always 8; rows >= B are masked out), BN = output columns per program,
+# J = chain steps loaded at once, sxb / swn / syb = row strides of x, w and y.
+# _halve is one level of the shuffle-down tree, _accum adds J chain steps to every lane, and _gemvx_kernel and
+# _gemv2t_kernel are the two families described above.
 if HAVE_TRITON:
     @triton.jit
     def _halve(v, BB: tl.constexpr, BN: tl.constexpr, H: tl.constexpr):
@@ -131,11 +140,12 @@ QWEN_DECODE_FAMILY = {"q_proj": ("gemv2t", 16), "k_proj": ("gemvx", 32), "v_proj
 import os
 
 # Launch configuration (does not change the summation order): output tile, warps, chain steps per load.
+# Default for calls that pass none; the engine passes TUNED below. The TC_BG_* variables are read at import.
 CFG = dict(block_n=int(os.environ.get("TC_BG_BN", 16)), num_warps=int(os.environ.get("TC_BG_WARPS", 4)),
            unroll=int(os.environ.get("TC_BG_UNROLL", 1)))
 
 
-# Fastest exact launch config per Linear on the T4 (sweep r30: every listed config bit-exact vs F.linear):
+# Fastest exact launch config per Linear on the T4 (sweep: evidence r30, r31; every config tried was exact):
 # (block_n, num_warps, unroll). v_proj shares k_proj's shape, up_proj shares gate_proj's.
 TUNED = {"q_proj": (8, 4, 4), "k_proj": (4, 8, 4), "v_proj": (4, 8, 4), "o_proj": (8, 2, 4),
          "gate_proj": (8, 2, 4), "up_proj": (8, 2, 4), "down_proj": (16, 4, 4), "lm_head": (16, 2, 4)}
@@ -146,7 +156,7 @@ def batched_linear(X: torch.Tensor, W: torch.Tensor, bias: torch.Tensor | None, 
                    unroll: int | None = None) -> torch.Tensor:
     """X: [B, K] fp16 (B <= 8), W: [N, K] fp16 contiguous, bias: [N] fp16 or None. Returns [B, N] fp16 equal,
     row by row, to cuBLAS's M=1 F.linear for the given kernel family ("gemvx" with `lanes` 32 or 8, or
-    "gemv2t")."""
+    "gemv2t"). block_n, num_warps and unroll only affect speed (None = CFG)."""
     block_n = block_n or CFG["block_n"]
     num_warps = num_warps or CFG["num_warps"]
     J = unroll or CFG["unroll"]

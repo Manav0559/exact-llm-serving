@@ -1,8 +1,8 @@
 """Target-model helpers shared by the oracle, the engines and the probes.
 
 Every forward here calls the provided Transformers model exactly as given (default SDPA
-attention, default DynamicCache, default logits), one request per forward, so a request's
-numerics match the judge's single-request oracle.
+attention, default DynamicCache, default logits), one request per forward. This is the
+computation the fast paths must reproduce bit for bit.
 """
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ def final_logits_mode() -> str:
     """How the oracle computes a multi-token (prefill) forward's logits.
     "all"  (default): the default Transformers call, lm_head on every row of the chunk.
     "last": logits_to_keep=1, lm_head on the last row only (what generate() does).
-    The two can differ in fp16 bits on the T4, so the engine must use the judge's convention.
+    The two can differ in fp16 bits on the T4, so the engine must use the same convention as the
+    oracle it is compared with (evidence/r5_overlap_and_logits.md).
     Read from the environment on every call (TC_FINAL_LOGITS) so tests can switch it."""
     m = os.environ.get("TC_FINAL_LOGITS", "all")
     if m not in ("all", "last"):
@@ -33,6 +34,7 @@ def call_kwargs(n_tokens: int) -> dict:
 
 
 def load_target(device: str = "cuda"):
+    """Load the pinned model revision in FP16, evaluation mode, on `device`."""
     from transformers import Qwen2ForCausalLM
 
     model = Qwen2ForCausalLM.from_pretrained(TARGET, revision=TARGET_REVISION, dtype=torch.float16)
@@ -40,6 +42,7 @@ def load_target(device: str = "cuda"):
 
 
 def new_cache(model):
+    """An empty KV cache for one request: per layer, keys and values of shape [1, kv_heads, length, head_dim]."""
     from transformers import DynamicCache
 
     return DynamicCache(config=model.config)
@@ -59,7 +62,7 @@ def forward(model, ids: list[int], cache, device: str = "cuda") -> torch.Tensor:
 
 
 def chunk_spans(n: int, chunk: int = CHUNK) -> list[tuple[int, int]]:
-    """Prefill chunk boundaries, aligned to position 0 like the oracle."""
+    """Prefill chunk boundaries [start, end), aligned to position 0 like the oracle; the last may be shorter."""
     return [(s, min(s + chunk, n)) for s in range(0, n, chunk)]
 
 

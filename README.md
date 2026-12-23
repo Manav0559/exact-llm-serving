@@ -1,150 +1,151 @@
 # Exact LLM serving on one T4
 
-An inference engine for Qwen2.5-1.5B (FP16) that serves requests arriving over time.
-- It cuts time to first token and the pauses between streamed tokens.
-- It keeps every output token identical to a single-request greedy reference.
+An inference engine for Qwen2.5-1.5B (FP16) that serves requests arriving over time on a single T4 GPU.
+- It cuts the time to first token and the pauses between streamed tokens.
+- It keeps every output token identical to a greedy reference that runs one request at a time.
 
-Status (ship tag `final-7dec-a`): scheduler/prefix design frozen on 30 Nov; exact forward-path speed-ups added
-and verified on 1-3 Dec (cached decode attention, fused elementwise kernels, per-length graphs for short final
-chunks, in-place KV append, exact batched decode); warmup self-test with fallback tiers and a time budget (6-7 Dec).
-Bit-identical output on every public request and on 50+ generated traces spanning the official input bounds.
-Development measurements were taken on Kaggle and Colab T4s (`evidence/`, development only); official practice
-numbers come from a Colab T4 run of the command below.
+## Results
+
+Official practice run on a Colab T4: three trials per variant, medians, every output exact, all guards pass
+(`results/summary.json`).
+
+| Workload | Metric | Baseline | Optimized | Ablation |
+|---|---|---|---|---|
+| Burst | p95 time to first token | 8643 ms | **2386 ms (3.62x)** | 7943 ms (1.09x) |
+| Pressure | p95 worst gap of the steady streams | 399 ms | **116 ms (3.44x)** | 437 ms (0.91x) |
+
+The ablation is the optimized engine with the stock Transformers forward, so almost all of the gain comes from the
+faster exact forwards (batched decode included). Runs that switch off only batched decode or only prefix reuse are in `results/abl_batch/` and
+`results/abl_prefix/`, summarised in `results/figures/ablations.csv`.
+
+During development the engine was exact on 200 random traces at the official input bounds (stress seeds 2-21; seeds
+12-21 with batched decode on, the earlier ones before it was added). `evidence/INDEX.md` lists every development measurement and the script that made it.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `submission.py` | Adapter: `make_engine(context, variant)` for `"optimized"` and `"ablation"` |
-| `twoclocks/engine.py` | Request state, admission (max 8 active), exact chunk-aligned prefix reuse, the reference policy |
-| `twoclocks/policies.py` | Alternative schedulers evaluated (deadline-feasible, round-plus); `optimized` keeps the reference round order, which scored best on stress traces |
-| `twoclocks/lean.py` | Lean forward: same tensor ops as Transformers, bit-identical, less Python overhead |
-| `twoclocks/graphs.py` | Decode with CUDA-graph segments; attention stays eager |
-| `twoclocks/fused.py` | Triton kernels reproducing eager fp16 elementwise results (RMSNorm, RoPE, SiLU-mul) |
-| `twoclocks/batched_decode.py`, `twoclocks/batched_gemv.py`, `twoclocks/triton_gemv.py` | Exact batched decode: Triton GEMVs that replay the batch-1 cuBLAS reduction order, graph-captured per batch size |
-| `twoclocks/variants.py` | Builds `optimized` / `ablation`; environment switches (table below) |
-| `twoclocks/selftest.py` | Warmup self-test against the batch-1 oracle, fallback tiers, time budget |
-| `twoclocks/model.py` | Reference forwards (default Transformers call, one request per forward) shared by the oracle, engines and probes |
-| `twoclocks/driver.py` | Practice replay driver + metrics |
-| `twoclocks/sim.py`, `tools/sim_policies.py` | Virtual-time simulator for scheduling policies |
-| `tools/practice.py` | Runs baseline / optimized / ablation and writes `results/practice.json` |
-| `tools/ablations.py` | Supplementary single-mechanism ablations (`TC_ABLATE=batch`, `prefix`) under `results/abl_*/` |
-| `tools/live_check.py` | Fresh run of a mini-trace with oracle check and per-request timestamps |
-| `probes/` | GPU checks: bit-identity and timings |
+| `twoclocks/engine.py` | Request state, admission (at most 8 active), prefix reuse, executors, the reference round order |
+| `twoclocks/variants.py` | Builds the variants; environment switches; self-test fallback tiers |
+| `twoclocks/model.py` | Reference forwards (Transformers, one request per forward), shared by the oracle, engines and probes |
+| `twoclocks/lean.py` | Lean forward: the same tensor ops as Transformers with less Python; cached decode attention; KV append |
+| `twoclocks/graphs.py` | Forwards captured as CUDA graph segments; attention stays eager |
+| `twoclocks/fused.py` | Triton kernels that reproduce the eager fp16 results of RMSNorm, RoPE and SiLU*mul |
+| `twoclocks/batched_decode.py`, `triton_gemv.py`, `batched_gemv.py` | Exact batched decode: the round, its Triton kernels, and the summation orders on the CPU |
+| `twoclocks/selftest.py` | Warmup self-test against the provided model |
+| `twoclocks/policies.py`, `sim.py` | Other schedulers that were evaluated, and the virtual-time simulator |
+| `twoclocks/driver.py` | Practice replay driver, metrics and scoring |
+| `tools/` | Practice run, stress test, live check, simulations, figures |
+| `probes/` | T4 checks: bit identity and timings of each mechanism |
 | `tests/` | CPU tests on a tiny random model |
+| `results/` | Official Colab T4 results |
+| `evidence/` | Notes and data of the development measurements, with an index |
+| `requirements.txt` | Notes that no extra packages are needed beyond the pinned T4 setup |
+| `kit/` | Official files: problem statement, evaluation, public workloads, T4 setup |
 
 ## Run
 
-On a Colab T4, from the repository root, one command reproduces `results/practice.json`:
+On a Colab T4, from the repository root, one command reproduces `results/practice.json` (and `summary.json`,
+`traces.json`):
 
 ```bash
 python kit/benchmark/setup_t4.py && python tools/practice.py
 ```
 
-`setup_t4.py` installs the pinned stack (torch 2.12.0+cu126, transformers 5.15.1) and verifies the T4.
-`practice.py` also writes `results/summary.json` and `results/traces.json`.
+`setup_t4.py` installs the pinned packages (torch 2.12.0+cu126, transformers 5.15.1) and checks the GPU.
+`practice.py` runs baseline, optimized and ablation, three trials each, on both public workloads.
 
-`tools/practice.py` runs baseline, optimized and ablation, 3 trials each, on both public workloads.
-Other tools:
+More T4 commands:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 23 tests
-python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
-python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
-python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
-python probes/final_logits_check.py                       # T4: all-rows vs last-row logits convention
-python tools/diag_traces.py --seeds 1 2 3 --policies round round+follow   # CPU: virtual-time diagnosis
-python tools/live_check.py                                # T4: fresh optimized run on a small trace, oracle check,
-                                                          #     per-request timestamps + counters (--trace FILE, --baseline)
-python probes/profile_forward.py                          # T4: kernel time vs GPU idle per chunk / decode / replay
-python probes/dec_attn_check.py                           # T4: cached decode attention, bitwise + timing
-python probes/chunk_kv_check.py                           # T4: cached chunk K/V, bitwise + timing
-python probes/fused_check.py                              # T4: fused kernels, exhaustive bitwise + timing
-python probes/kvbuf_check.py                              # T4: in-place KV append, bitwise + timing
-python probes/partial_verify.py                           # T4: per-length partial-chunk graphs, bitwise + oracle
-python probes/first_hit.py                                # T4: no first-time cost inside a timed replay
-python tools/figures.py                                   # results/ -> results/figures/ (charts, metric and counter tables; needs matplotlib)
+python tools/live_check.py --baseline         # small trace: oracle check, timestamps per request, counters
+python tools/ablations.py                     # switch off one mechanism at a time -> results/abl_*/
+python tools/stress.py --traces 10 --seed 1   # random traces at the official input bounds
+python tools/replay_leak.py --cuda            # nothing survives from one replay to the next
+python probes/batched_decode_check.py         # one mechanism: bit identity and timing
 ```
 
-## Variants
+On a CPU (needs torch and transformers; figures need matplotlib):
 
-- `optimized`: reference round order + fast executor + exact prefix reuse.
-  - Fast executor: lean op-for-op forward; CUDA-graph segments for decode, full 128-token chunks and
-    partial final chunks of 2-63 tokens (one graph per exact length, captured at warmup); no logits
-    for non-final chunks.
-  - Cached decode attention: decode SDPA runs PyTorch's math backend on sm_75, which re-upcasts,
-    re-expands (GQA) and re-scales the whole K/V cache every step. The engine keeps those
-    elementwise results per layer and appends one row per decode; same matmul/softmax calls, so the
-    output is bit-identical (`lean.py: cached_decode_attention`; `evidence/r8_dec_attn.md`,
-    `evidence/r8_ab_end_to_end.md`).
-  - Fused elementwise kernels (`fused.py`, Triton): RMSNorm (around the eager mean), RoPE and
-    SiLU*mul, rounding at the same points as eager, IEEE division, libdevice exp/rsqrt, no FMA
-    contraction (`evidence/r10_r11_fused_partial.md`, `evidence/r14_fused_ab.md`).
-  - In-place KV append (`lean.py: append_kv`): each layer appends into a private buffer instead of
-    `torch.cat` over the whole cache; ownership checks keep prefix snapshots safe (`evidence/r15_kvbuf.md`).
-  - Exact batched decode (`batched_decode.py`, `triton_gemv.py`): when 3 or more requests are
-    decoding, one forward advances all of them, reading each weight matrix once instead of once per
-    request. Batching normally changes cuBLAS's summation order, so the Triton GEMV kernels replay the
-    order cuBLAS uses for one row (recovered on the T4 with FPRev, Xie et al., ATC '25: per-lane
-    sequential chains plus a shuffle tree for gemvx; 512-wide segments and a sequential lane sum for
-    gemv2T; bias added in fp32 after the sum). RMSNorm, KV append and attention stay per request;
-    everything else in the round is captured as CUDA graphs per batch size at warmup. Bit-identical to
-    single decodes on the T4 (720 rows, 0 diffs); round 1.3-1.9x faster than B single decodes for
-    B = 3-8; stress A/B over two seeds: Burst +0.55, Pressure +1.17, every trace exact
-    (`evidence/r25`-`r31`).
-  - A warmup self-test checks bit-identity against the provided model (six synthetic prompts covering
-    full/partial/first chunks, graph and lean paths, 70 decodes, a prefix-restored cache; with batching
-    on, also batched rounds of 3 and 8 requests row by row). On a mismatch it tries the tiers in
-    `variants.FALLBACK_TIERS` order, each tier first with batched decode and then without it
-    (`/nobatch`): with fused kernels on, it switches
-    off the chunk graphs, the decode graph, both, and cached attention + KV buffer in turn; then the
-    same eight combinations with fused kernels off; then the Transformers forward. Scheduler order and prefix reuse stay
-    on in every tier. Counters `executor` and `fast_selftest` record the tier used and why.
-- State across replays: every `make_engine` call starts with an empty queue, empty KV caches and an
-  empty prefix store. The per-process CUDA-graph runners keep only weights views and static
-  input/output buffers. Those buffers still hold the previous forward's activations, but every
-  forward overwrites them before reading, so nothing prompt-derived carries across trials.
-- `ablation`: the same engine with the Transformers forward (`TC_ABLATE=executor`; `prefix` and
-  `scheduler` are also available). Single-mechanism comparisons on the fast path use executor
-  flags, e.g. `TC_EXECUTOR=fast/nofused` or `fast/nodecattn` (see `engine.build_executor`).
+```bash
+python tests/test_engine.py                   # 23 tests
+python tools/check_results.py                 # recompute the scores in results/ from the raw trials
+python tools/stress.py --cpu-tiny --traces 4  # stress logic on a tiny model
+python tools/live_check.py --tiny --out /tmp/live.json    # live check on a tiny model
+python probes/fprev_gemv.py --selftest        # summation-order recovery on known trees
+python tools/diag_traces.py --seeds 1 2 3 --policies round deadline:150 batched:3    # schedulers in virtual time
+python tools/figures.py --out /tmp/figures     # charts and tables of results/ (default: results/figures/)
+```
+
+Every script starts with the question it answers, how to run it and where its result is written down.
+
+## How it works
+
+**The constraint.** Changing how work is batched changes fp16 rounding and can flip a greedy token. So every
+forward computes exactly what the reference computes for that request:
+- prompts in 128-token chunks aligned to position 0, one request per forward;
+- then one token per decode. A batched decode round computes each row in the one-row summation order, so each row
+  equals its own one-request forward bit for bit.
+
+Speed comes from making these forwards cheaper, reading the weights once for several decodes, and reusing
+identical prefix computations. The order of work is the reference round order, which scored best overall.
+
+**Variant `optimized`**
+- *Lean forward and CUDA graphs* (`lean.py`, `graphs.py`): graphs for decode, full 128-token chunks and final chunks
+  of 2-63 tokens (one graph per exact length, captured at warmup); no logits for non-final chunks.
+- *Cached decode attention* (`lean.py: cached_decode_attention`): on the T4, decode attention runs PyTorch's math
+  path, which converts, expands and scales the whole K/V cache at every step. The engine keeps those values per
+  layer and adds one row per decode; the matmul and softmax calls are the same (`evidence/r8_dec_attn.md`).
+- *Fused kernels* (`fused.py`): RMSNorm (around the eager mean), RoPE and SiLU*mul in Triton, rounding at the same
+  points as the eager ops (`evidence/r10_r11_fused_partial.md`, `evidence/r14_fused_ab.md`).
+- *In-place KV append* (`lean.py: append_kv`): new rows go into a private buffer instead of `torch.cat` over the whole
+  cache; ownership checks keep prefix snapshots safe (`evidence/r15_kvbuf.md`).
+- *Exact batched decode* (`batched_decode.py`, `triton_gemv.py`): with 3 or more requests decoding, one forward
+  advances all of them and reads each weight matrix once. The Triton kernels replay the order in which cuBLAS adds up
+  a single row, recovered on the T4 with the FPRev method (Xie et al., ATC '25). RMSNorm, KV append and attention stay
+  per request. A round is 1.26-1.75x faster than single decodes for 3-8 requests
+  (`evidence/r32_final_reverify_batch_default.md`).
+- *Exact prefix reuse* (`engine.py: PrefixStore`): chunk-aligned prefixes already computed in the same replay are
+  reused.
+
+**Variant `ablation`**: the same engine with the Transformers forward. `TC_ABLATE` selects another mechanism.
+
+**Warmup self-test** (`selftest.py`): compares the fast path with the provided model bit for bit on seven synthetic
+prompts (full, partial and first chunks, graph and lean paths, the longest prompt with 64 decodes, a restored
+prefix) and on batched rounds of 3 to 8 requests. On a mismatch the engine tries the tiers in
+`variants.FALLBACK_TIERS`, each with and without batched decode, and in the end the Transformers forward. After 240 s
+it goes straight to the Transformers forward. The counters `executor` and `fast_selftest` show the tier in use.
+
+**State across replays**: every `make_engine` call starts with an empty queue, KV caches and prefix store. The
+CUDA-graph runners are kept per process; their buffers are overwritten by every forward before they are read
+(`evidence/r40_replay_leak_seed17.md`).
 
 ## Switches (environment variables)
 
-The judge runs the adapter with defaults and sets none of these, so the defaults are what is judged.
-Changing the judged behaviour means editing the default in code (`twoclocks/model.py:
-final_logits_mode`, `twoclocks/variants.py: make_variant`), running the tests, committing, and
-regenerating `results/practice.json` from that commit.
+The judge sets none of these, so the defaults are what is judged. To change the judged behaviour, edit the default in
+`twoclocks/model.py: final_logits_mode` or `twoclocks/variants.py: make_variant`, run the tests, commit, and
+regenerate `results/` from that commit.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TC_FINAL_LOGITS` | `all` | How the oracle computes a prefill forward's logits: `all` = default Transformers call (every row), `last` = `logits_to_keep=1`. They differ in fp16 bits on the T4; both modes are verified exact against a matching oracle. |
-| `TC_FOLLOW` | `0` | `1` = follower mode: a request whose prompt equals an earlier one in the same replay re-emits that request's committed tokens (the identical computation), then continues from its KV. Off by default. |
-| `TC_BATCH` | `3` | Exact batched decode when at least this many requests are decoding; `0` turns it off (also `TC_ABLATE=batch`). |
-| `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus`. |
-| `TC_ABLATE` | `executor` | Which mechanism the `ablation` variant replaces: `executor`, `prefix`, `scheduler`, `batch`. |
-| `TC_EXECUTOR` | `fast` | Executor spec with optional flags: `/nofused`, `/fused=rms+act`, `/nodecattn`, `/nokvbuf`, `/nopartial`, `/nochunkgraph`, `/nodecodegraph`, `/chunkkv` (experiments only). |
+| `TC_BATCH` | `3` | Batched decode when at least this many requests are decoding; `0` turns it off |
+| `TC_ABLATE` | `executor` | What the `ablation` variant replaces: `executor`, `prefix`, `scheduler` or `batch` |
+| `TC_FINAL_LOGITS` | `all` | How the oracle computes a prefill forward's logits: `all` = default Transformers call, `last` = `logits_to_keep=1`. They differ in fp16 bits; the engine is exact against the matching oracle in both modes |
+| `TC_FOLLOW` | `0` | `1` = a request whose prompt equals an earlier one in the same replay re-emits that request's tokens, then continues from its KV cache |
+| `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus` |
+| `TC_EXECUTOR` | `fast` | Executor with optional flags for experiments: `/nofused`, `/fused=rms+act`, `/nodecattn`, `/nokvbuf`, `/nopartial`, `/nochunkgraph`, `/nodecodegraph`, `/chunkkv` |
+| `TC_SELFTEST_BUDGET_S` | `240` | Time the self-test may spend on fallback tiers |
 
 ## Evaluated and not adopted
 
-Evidence in `evidence/` and `tools/diag_traces.py`:
-- Prefill-priority schedulers (deadline, round-plus, SlackMax, RoundSlack, Incumbent): each trades Pressure
-  gaps for Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every
-  steady stream's round gets longer.
-- Decode and prefill chunk on two CUDA streams: bit-identical, but only 3-5 ms saved per round.
-- Cached expanded K/V for masked chunks: bit-identical, no measurable gain (`evidence/r9_chunk_kv.md`).
-- Host-overhead work: only 4-5% of a replay is host time between forwards (`tools/host_gaps.py`).
-- Batched decode with stock cuBLAS, and speculative verification: a multi-row cuBLAS forward changes fp16
-  rounding, so it can flip a greedy token relative to the one-row oracle. (The adopted batched decode
-  uses kernels that replay the one-row order instead; see Variants.)
-
-## Key design constraint
-
-Changing how work is batched changes fp16 rounding and can flip a greedy token. So every forward a
-request sees has the reference's shape:
-- batch 1 (a batched decode round computes each row with the one-row summation order, so each row is
-  its own batch-1 forward bit for bit);
-- 128-token prefill chunks aligned to position 0;
-- then one token per decode.
-
-Speed comes from cheaper identical forwards, reading the weights once for several decodes, the order of
-work, and reusing identical prefix computations.
+- Schedulers that favour prefill (deadline, round-plus, SlackMax, RoundSlack, Incumbent): each trades Pressure gaps for
+  Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every steady stream's round gets
+  longer. `evidence/r20_sched_sim.md` has the final comparison of deadline, RoundSlack and Incumbent; round-plus and
+  SlackMax have no note, but `tools/sim_policies.py` and `tools/diag_traces.py` can run them.
+- Decode and prefill chunk on two CUDA streams: exact, but only 3-5 ms saved per round
+  (`evidence/r5_overlap_and_logits.md`).
+- Cached expanded K/V for prefill chunks: exact, no measurable gain (`evidence/r9_chunk_kv.md`).
+- Launching the next forward before reading the token: the GPU is idle only 0.7% of a replay (`evidence/r21_idle.md`).
+- Batched decode with stock cuBLAS, and speculative verification: a multi-row cuBLAS forward changes fp16 rounding, so
+  it can flip a token.

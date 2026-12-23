@@ -1,15 +1,17 @@
-"""T4 probe: fused elementwise kernels (twoclocks/fused.py) vs the eager ops, bit for bit.
+"""Are the fused kernels (twoclocks/fused.py) bit-identical to the eager ops, and how much time do they save?
 
 1. rsqrt: libdevice rsqrtf (Triton) vs torch.rsqrt on EVERY positive float32 bit pattern (+inf, nan).
 2. silu_mul: every finite fp16 g x 1024 fp16 u values (incl. specials) vs F.silu(g) * u.
-3. rope: 40 batches of [1, H, 128, 128] q/k-like tensors drawn from all fp16 values and from real-scale
-   values, real cos/sin for positions up to 1200, transposed (projection) layout; vs eager.
+3. rope: 40 batches of q/k-like tensors drawn from all fp16 values and from real-scale values, real cos/sin
+   for positions up to 1200, transposed (projection) layout. A stride difference also counts as a diff.
 4. rms: 40,000 rows x 1536 of varied scale vs LeanQwen2._rms eager.
 5. Model level: FastExecutor fused on/off (both with graphs and cached attention): final-chunk logits,
    every decode's logits (8 prompt lengths x 140 decodes) and every layer's KV; tokens vs the oracle.
 6. Timing: 12 ABBA pairs each for 60 decodes after a 768-token prompt and for a 768-token prefill.
 
-  python probes/fused_check.py             # prints FZ lines (JSON)
+  python probes/fused_check.py                   # needs a T4; prints FZ lines (JSON)
+
+Result: evidence/r10_r11_fused_partial.md (explains the rsqrt and rope diffs, see also probes/fused_diag.py).
 """
 import json
 import random

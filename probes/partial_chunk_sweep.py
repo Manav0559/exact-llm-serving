@@ -1,11 +1,12 @@
-"""T4 sweep: partial prefill chunks (length M < 128). Today they run the lean eager path; would a
-CUDA-graph runner per exact length M help, and what does capturing one cost?
+"""Is a CUDA-graph runner per exact length worth it for partial prefill chunks (length M < 128)?
 
-For each M: (a) first chunk (no past) and (b) a chunk after 256 tokens of past:
+For each M, as a first chunk (no past) and as a chunk after 256 tokens of past:
   - lean eager wall ms (synchronized), graph-runner wall ms, bitwise equality of logits + KV;
   - runner capture time (s) and GPU memory added (MiB).
 
-  python probes/partial_chunk_sweep.py      # prints PC lines (JSON)
+  python probes/partial_chunk_sweep.py           # needs a T4; prints PC lines (JSON)
+
+Result: evidence/r10_r11_fused_partial.md (adopted for M = 2..63; checked by probes/partial_verify.py).
 """
 import json
 import statistics

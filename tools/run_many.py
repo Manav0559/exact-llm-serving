@@ -1,6 +1,8 @@
-"""Run several shell commands in sequence (one GPU job), each with its own env, logging a header per step.
+"""Run several shell commands one after another in one GPU job, with a header and exit code per step.
 
   python tools/run_many.py "TC_EXECUTOR=fast/nodecattn python -u tools/stress.py --seed 2" "python -u tools/practice.py"
+
+Used for the A/B runs that must share one machine (evidence/r8_ab_end_to_end.md, evidence/r20_logits.md).
 """
 import subprocess
 import sys

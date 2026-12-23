@@ -1,12 +1,17 @@
-"""Diagnose stress traces in virtual time (no GPU): which request sets the p95, and why.
+"""Which scheduling policy scores best on the stress traces, and which request sets the p95? (virtual time)
 
-Regenerates the same traces as tools/stress.py (same seed, same rng consumption; text pools are
-replaced by distinct fake token streams, which keeps every repeat / shared-prefix relation), replays
-baseline and optimized policies with T4-measured costs, and prints per-trace ratios plus, for Burst,
-the anatomy of the p95 request.
+Regenerates the traces of tools/stress.py (same seeds; text prompts are replaced by distinct fake token
+streams, which keeps every repeat and shared prefix), replays the baseline and the optimized policies with
+T4-measured costs, and prints the ratio per trace and the mean score per policy. --detail also explains the
+p95 request of each Burst trace.
 
-  python tools/diag_traces.py --seeds 1 --traces 10 --detail
-  python tools/diag_traces.py --seeds 1 2 3 --traces 10 --policies round slackmax
+  python tools/diag_traces.py --seeds 1 --traces 10 --detail         # CPU only
+  python tools/diag_traces.py --seeds 1 2 3 --traces 10 --fast 17.5,25.7 --policies round deadline:150 batched:3
+
+Policy names: round, deadline:<gap ms>, slackmax, roundslack, incumbent (each with optional key=value settings),
+batched:<threshold>, batchedtab:... and batchedm:... (batched decode with measured round times); "+follow" may be
+added to a name. See policy_factory.
+Results: evidence/r20_sched_sim.md, r29_sim_batched_decode.md, r33_batched_append_decision.md.
 """
 import argparse
 import random
@@ -37,7 +42,8 @@ def traces(seed, n):
 
 
 class BatchedRoundSim:
-    """Simulation-only cost model of exact batched decode (evidence/r28): round order, but when at least
+    """Simulation-only cost model of exact batched decode (results in evidence/r29_sim_batched_decode.md,
+    constants from evidence/r29_batched_gemv_b1_lmhead.md): round order, but when at least
     T requests are decoding, all their decodes run as ONE batched forward whose cost is
       layers' GEMVs  12.4 ms x (3.1 + 0.057 (B-1))   (batched kernel ~3.1x one cuBLAS M=1 at B=1, ~3.5x at 8)
       lm_head         2.4 ms x (1 + (B-1)/7)         (4.5 ms at B=1 -> 9.0 at B=8, scaled to the profile)

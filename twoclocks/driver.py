@@ -23,6 +23,7 @@ class ContractError(RuntimeError):
 
 
 def _strip(r):
+    """The fields an engine may see (hides `steady`)."""
     return dict(request_id=r["request_id"], arrival_ms=r["arrival_ms"], prompt_ids=list(r["prompt_ids"]),
                 output_tokens=r["output_tokens"])
 
@@ -30,7 +31,9 @@ def _strip(r):
 def run_replay(engine, requests: list[dict], pressure: bool = False, on_step: Callable | None = None,
                time_limit_s: float = REPLAY_LIMIT_S, clock: Callable[[], float] | None = None,
                sleep: Callable[[float], None] | None = None) -> dict:
-    """Replay `requests` (fixture order) through `engine`. Returns raw per-request records."""
+    """Replay `requests` (fixture order) through `engine`. Returns raw per-request records: token ids, scheduled
+    arrival (ms) and commit times (ms). Raises ContractError if the engine breaks the contract (wrong id or
+    type, too many tokens, more than 8 commits per request in one step, over the time limit)."""
     order = {r["request_id"]: i for i, r in enumerate(requests)}
     budget = {r["request_id"]: r["output_tokens"] for r in requests}
     held = [r for r in requests if pressure and not r.get("steady", False)]
@@ -99,17 +102,22 @@ def run_replay(engine, requests: list[dict], pressure: bool = False, on_step: Ca
 
 
 def warmup(make):
+    """Untimed replay of the two fixed warmup requests on a separate engine."""
     run_replay(make(), [dict(r) for r in WARMUP])
 
 
-# ---------------------------------------------------------------- metrics (judge formulas)
+# ---------------------------------------------------------------- metrics (official formulas)
 
 def p95(values: list[float]) -> float:
+    """Nearest-rank 95th percentile."""
     v = sorted(values)
     return v[math.ceil(0.95 * len(v)) - 1]
 
 
 def trial_metrics(trial: dict, steady_ids: set[str], oracle: dict | None) -> dict:
+    """Metrics of one replay. TTFT = first commit - scheduled arrival; makespan = last commit - first arrival;
+    with steady_ids also the p95 of each steady stream's largest gap between two commits; with an oracle
+    also the share of requests whose tokens all match."""
     sched, commits, toks = trial["scheduled_arrival_ms"], trial["commit_ms"], trial["token_ids"]
     ttft = {k: commits[k][0] - sched[k] for k in commits if commits[k]}
     makespan = max(c[-1] for c in commits.values()) - min(sched.values())
@@ -131,7 +139,9 @@ def median(xs):
 
 
 def score_family(base: list[dict], opt: list[dict], pressure: bool) -> dict:
-    """Judge-style normalized latency score (0-20) for one trace, plus guard checks."""
+    """Official normalized latency score (0-20) for one trace, plus guard checks. Full score needs a 2x
+    better median. The score is 0 if any token differs, or if makespan (or, for Pressure, p95 TTFT) is more
+    than 1.25x the baseline's."""
     key = "p95_worst_gap_ms" if pressure else "p95_ttft_ms"
     B = median([m[key] for m in base])
     T = median([m[key] for m in opt])

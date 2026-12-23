@@ -1,5 +1,7 @@
-"""Reveal the fp32 summation order of a GEMV (y = W x, one output row = one dot product of length K) by
-black-box numerical testing (the FPRev idea, Xie et al., USENIX ATC '25, arXiv 2411.00442).
+"""In which order does cuBLAS add up the terms of a one-row Linear (a GEMV)?
+
+Finds the fp32 summation order of y = W x (one output row = one dot product of length K) by black-box
+numerical tests (the FPRev idea, Xie et al., USENIX ATC '25, arXiv 2411.00442).
 
 For a pair of term positions (i, j), choose inputs so that term i = +2^27, term j = -2^27 and every other
 term = u = 2^-12 exactly (fp16 x fp16 products are exact in fp32). Any partial sum of up to ~32k units added
@@ -12,8 +14,12 @@ Batching: x = 2^12 everywhere; each output row carries its own pair through its 
 The fp16 output (count x 2^-12 <= 0.5) is exact for up to 2048 probed positions; longer dots are probed on a
 subset (other weights 0). If the kernel flushed subnormals, every output would be 0 (checked).
 
-  CPU self-test (synthetic known trees):  python probes/fprev_gemv.py --selftest
-  T4:  python probes/fprev_gemv.py --shape k_proj      # prints FP lines (JSON) and saves the LCA matrix
+  python probes/fprev_gemv.py --selftest                             # CPU: recovers known synthetic trees
+  python probes/fprev_gemv.py --shape k_proj                         # needs a T4; prints FP / FPB lines
+  python probes/fprev_gemv.py --shape down_proj --hyp gemvx:32       # needs a T4; tests a given structure
+
+The LCA matrix is saved under --out; tools/fprev_decode.py turns the printed FPB lines into a merge list.
+Results: evidence/r26_fprev_stage1.md (k_proj, q_proj), evidence/r27_fprev_stage2_all_shapes.md (all shapes).
 """
 from __future__ import annotations
 
@@ -32,7 +38,7 @@ BIG_W, UNIT_W, X = 2.0 ** 15, 2.0 ** -24, 2.0 ** 12
 BIG, UNIT = BIG_W * X, UNIT_W * X          # 2^27 and 2^-12
 
 
-# ---------------------------------------------------------------- tree reconstruction (pure python)
+# ---- tree reconstruction (CPU)
 def build_merges(lca: np.ndarray):
     """lca[i, j] = number of leaves under the LCA of i and j (i != j). Union-find over pairs in increasing LCA
     size: every union of two different sets is one fp32 add of the summation tree. Returns (merges, bad):
@@ -155,7 +161,7 @@ def selftest():
     assert ok, "lanes32"
 
 
-# ---------------------------------------------------------------- GPU probing of F.linear at M=1
+# ---- GPU probing of F.linear on one row
 SHAPES = {"q_proj": (1536, 1536, True), "k_proj": (1536, 256, True), "o_proj": (1536, 1536, False),
           "gate_proj": (1536, 8960, False), "down_proj": (8960, 1536, False), "lm_head": (1536, 151936, False)}
 # expected cuBLAS kernel (substring) and grid x for the oracle's M=1 Linear (evidence r25 Stage 0)

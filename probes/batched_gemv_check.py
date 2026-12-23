@@ -1,14 +1,15 @@
-"""T4 check (Stage 2): twoclocks.triton_gemv.batched_linear vs stock F.linear at M=1, row by row, bit for bit,
-on the real model weights of every decode Linear shape, plus a speed check.
+"""Does batched_linear (twoclocks/triton_gemv.py) equal F.linear on one row, bit for bit, and is it faster?
 
-For each Linear (layers 0 and 14: q, k, v, o, gate, up, down) and family in {gemvx, gemv2t}:
-  - 20,000 random activation rows (scaled normal, fp16) in batches of B = 1, 2, 4, 8; count rows whose
-    batched output differs from F.linear(row) in any bit;
-  - time 8 separate F.linear calls vs one batched_linear(B=8) (CUDA events, median of 50).
-The family that matches F.linear exactly (0 diffs) is the one to use for that shape; a shape with no exact
-family stays on cuBLAS.
+Runs on the real weights of every decode Linear (q, k, v, o, gate, up, down of layers 0 and 14, and lm_head),
+each with its kernel family from QWEN_DECODE_FAMILY:
+  - 20,000 random fp16 rows (2,000 for lm_head) in batches of B = 1, 2, 4, 8; counts the rows whose batched
+    output differs from F.linear(row) in any bit;
+  - times one and 8 separate F.linear calls vs batched_linear at B = 1 and B = 8 (CUDA events, median of 50).
 
-  python probes/batched_gemv_check.py          # prints BG lines (JSON)
+  python probes/batched_gemv_check.py            # needs a T4; prints BG lines (JSON)
+
+Results: evidence/r29_batched_gemv_b1_lmhead.md; evidence/r28_batched_gemv_t4.md (first version, which tried
+both families on every Linear).
 """
 import json
 import statistics
@@ -20,7 +21,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from twoclocks.model import load_target  # noqa: E402
-from twoclocks.triton_gemv import batched_linear  # noqa: E402
+from twoclocks.triton_gemv import QWEN_DECODE_FAMILY, batched_linear  # noqa: E402
 
 
 def out(tag, **kw):
@@ -45,7 +46,6 @@ def time_ms(fn, reps=50):
 def main():
     model = load_target()
     gen = torch.Generator(device="cuda").manual_seed(0)
-    from twoclocks.triton_gemv import QWEN_DECODE_FAMILY
     targets = []
     for li in (0, 14):
         lay = model.model.layers[li]
@@ -76,6 +76,7 @@ def main():
         out("shape", layer=li, linear=name, K=K, N=W.shape[0], family=fam, lanes=lanes, rows=rows, diff_rows=diffs,
             ms_cublas_1=round(t_ref1, 3), ms_cublas_8x=round(t_ref, 3), ms_batched_B1=round(t_one, 3),
             ms_batched_B8=round(t_bat, 3), speedup_B8=round(t_ref / t_bat, 2))
+
 
 if __name__ == "__main__":
     main()

@@ -1,13 +1,14 @@
-"""T4 measurement (no profiler): GPU idle between consecutive forwards in real replays.
+"""How long is the GPU idle between two forwards in a real replay (no profiler)?
 
-Wraps the engine's executor so each forward is bracketed by CUDA events recorded on the stream. The GPU
-time from the end event of forward i to the start event of forward i+1 is time the GPU had no forward
-queued (host work: scheduler, .item() sync, emit, Python, driver loop, launch latency). Reports, per
-public workload (3 replays each, after the judge-style warmup): total replay GPU span, summed idle, idle
-fraction, median/p90 idle per boundary. Decision rule (fixed in advance): build host run-ahead only if
-idle >= ~3% of replay time.
+Brackets each forward with CUDA events. The GPU time from the end of forward i to the start of forward i+1 is
+time without queued work: scheduler, .item() sync, emit, Python, driver loop, launch latency. For each public
+workload (3 replays, after the judge-style warmup) it reports the GPU span, the summed idle time and its share,
+and the median and p90 idle time per boundary. Decision rule fixed in advance: launch forwards ahead of the
+host only if idle is at least ~3% of the replay.
 
-  python probes/idle_events.py              # prints IE lines (JSON)
+  python probes/idle_events.py                   # needs a T4; prints IE lines (JSON)
+
+Result: evidence/r21_idle.md (0.7% idle, so nothing was built).
 """
 import json
 import statistics
@@ -53,7 +54,7 @@ def main():
             busy = [s.elapsed_time(e) for s, e, _ in evs]
             gaps = [evs[i][1].elapsed_time(evs[i + 1][0]) for i in range(len(evs) - 1)]
             span = evs[0][0].elapsed_time(evs[-1][1])
-            # boundaries inside a step (no driver sleep): ignore gaps > 50 ms (waiting for arrivals)
+            # gaps over 50 ms are the driver waiting for arrivals, not overhead
             inner = [g for g in gaps if g < 50]
             print("IE", json.dumps(dict(workload=w, trial=trial, forwards=len(evs), span_ms=round(span, 1),
                                         busy_ms=round(sum(busy), 1), idle_inner_ms=round(sum(inner), 1),

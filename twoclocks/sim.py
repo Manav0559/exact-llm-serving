@@ -4,7 +4,7 @@ only advance a virtual clock by a measured cost. Used to design scheduling polic
 Scheduling never changes numerics here (every forward keeps the oracle's shape), so exactness is
 tested separately (tests/, probes/); this module only answers "which order is faster?".
 
-Costs (ms) come from T4 measurements; until those arrive the defaults are placeholders.
+The default costs (ms) are only placeholders; tools/diag_traces.py passes its own measured costs.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from . import driver
 
 @dataclass
 class Costs:
-    decode_ms: float = 25.0          # one B=1 decode forward (placeholder until T4 numbers)
+    decode_ms: float = 25.0          # one B=1 decode forward
     decode_per_ctx_ms: float = 0.0   # extra per 1k tokens of context
     chunk_ms: float = 30.0           # one 128-token prefill chunk at context 0
     chunk_per_ctx_ms: float = 4.0    # extra per 1k tokens of context
@@ -26,6 +26,8 @@ class Costs:
 
 
 class VirtualClock:
+    """A clock in seconds that moves only when the fake model or sleep() advances it."""
+
     def __init__(self):
         self.t = 0.0
 
@@ -37,6 +39,8 @@ class VirtualClock:
 
 
 class FakeCache:
+    """KV cache stand-in that only tracks its length n; the engine sets n itself for prefix hits."""
+
     def __init__(self):
         self.n = 0
         self.layers = []

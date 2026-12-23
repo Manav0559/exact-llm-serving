@@ -1,14 +1,14 @@
-"""T4 probe: how often do the two final-chunk logits conventions give different TOKENS?
+"""How often do the two final-chunk logits conventions give different TOKENS?
 
 The oracle commits the first token from the final prefill chunk's logits. Computing lm_head on every row
 (default Transformers call) or only on the last row (logits_to_keep=1) changes fp16 bits; the question is
-whether that ever changes a greedy token. For N prompts built like the public workloads (text records
-repeated to a target length, every length class in 1..768) plus random-token prompts, generate 64 tokens
-with the oracle under both conventions and count sequences that differ and the first differing position.
+whether that ever changes a greedy token. For N prompts (four in five built like the public workloads, one in
+five random tokens; lengths 1..768), generate 64 tokens with the oracle under both conventions and count the
+sequences that differ and where.
 
-Reporting rule fixed in advance: report the counts; the default stays "all" (the stock call) either way.
+  python probes/logits_flip.py [--n 300]         # needs a T4; prints LF lines (JSON)
 
-  python probes/logits_flip.py [--n 300]     # prints LF lines (JSON)
+Result: evidence/r20_logits.md (0 of 300 sequences differ).
 """
 import argparse
 import json

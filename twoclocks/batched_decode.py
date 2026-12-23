@@ -1,11 +1,16 @@
 """One decode forward for B requests at once, bit-identical per row to B separate single-request decodes
-(Stage 3 of the exact batched-decode study; evidence r25-r29).
+(evidence r25-r31 tell how it was built and measured).
+
+Why: a decode spends most of its time reading the weights, so one forward that reads each weight matrix once
+for B requests costs much less than B forwards. The difficulty is exactness: the normal multi-row matrix product
+adds the terms in another order than the one-row product of the reference, so its fp16 result can differ. The
+kernels in triton_gemv.py keep the one-row order for every row.
 
 Batched (each output element depends on its own row only, or the kernel reproduces cuBLAS's M=1 order):
-  - every Linear: twoclocks.triton_gemv.batched_linear with the T4-measured family map (on CPU or when Triton
-    is unavailable: per-row F.linear, the same call the single-request path makes);
+  - every Linear, lm_head included: twoclocks.triton_gemv.batched_linear with the T4-measured family map (on
+    CPU or when Triton is unavailable: per-row F.linear, the same call the single-request path makes);
   - embedding, RoPE (per-row positions; elementwise), residual adds, SiLU*mul (elementwise).
-Per request (unchanged from the single-request path):
+Per request (same operation as in the single-request path):
   - RMSNorm (its mean is a reduction whose configuration could depend on the batch shape);
   - KV append and decode attention (each request has its own cache and length).
 The final logits are [B, V]; argmax per row (lowest index wins a tie, as in the single-request path).
@@ -33,6 +38,9 @@ def get_decoder(lean, use_triton: bool) -> "BatchedDecoder":
 
 
 class BatchedDecoder:
+    """Entry point of the batched decode: picks the captured graph segments for the current B (CUDA with
+    Triton), or runs the same operations without graphs (run_eager)."""
+
     def __init__(self, lean, use_triton: bool):
         self.l = lean
         self.use_triton = use_triton
@@ -40,6 +48,7 @@ class BatchedDecoder:
             import os
             from .triton_gemv import QWEN_DECODE_FAMILY, TUNED, batched_linear
             self._bl, self._fam = batched_linear, QWEN_DECODE_FAMILY
+            # TC_BG_UNTUNED (experiments): use triton_gemv.CFG for all Linears instead of the tuned configs
             self._cfg = {} if os.environ.get("TC_BG_UNTUNED") else TUNED
         self.kv_buf = False                      # set by FastExecutor (same switch as the graph runners)
         self.runners: dict = {}                  # (B, fused) -> BatchedSegmentRunner (graph segments per B)
@@ -55,9 +64,11 @@ class BatchedDecoder:
         return torch.cat([F.linear(x2d[i:i + 1].view(1, 1, K), W, b).view(1, -1) for i in range(B)])
 
     def _rms_rows(self, h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """RMSNorm one row at a time, so its mean runs on the same shape as in a single decode."""
         return torch.cat([self.l._rms(h[i:i + 1], w) for i in range(h.shape[0])])
 
     def runner(self, B: int, eager: bool = False) -> "BatchedSegmentRunner":
+        """The segment runner for exactly B requests, captured on first use and then kept."""
         key = (B, self.l.fused, eager)
         if key not in self.runners:
             self.runners[key] = BatchedSegmentRunner(self, B, self.l.fused, eager=eager)
@@ -71,7 +82,8 @@ class BatchedDecoder:
 
     @torch.inference_mode()
     def run(self, caches: list, toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance B single-request caches by one token each. Returns (argmax [B] device tensor, logits [B, V])."""
+        """Advance B single-request caches by one token each. Returns (argmax [B] device tensor, logits [B, V]).
+        With graphs, the logits are the runner's own buffer: the next run with the same B overwrites them."""
         if self.graphs:
             am, logits = self.runner(len(caches)).run(caches, toks)
             return am.clone(), logits
@@ -79,6 +91,8 @@ class BatchedDecoder:
 
     @torch.inference_mode()
     def run_eager(self, caches: list, toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """The whole batched decode without graphs, in one readable loop; BatchedSegmentRunner runs the same
+        operations cut into segments. Used when Triton is unavailable (e.g. on CPU)."""
         l = self.l
         B = len(caches)
         dev = l.embed.device
@@ -130,9 +144,9 @@ class BatchedDecoder:
 class BatchedSegmentRunner:
     """The batched decode forward for a fixed B, with everything except attention captured as CUDA-graph
     segments (as graphs.SegmentRunner does for single requests). Segment i: layer i-1's o_proj + residual +
-    norm + MLP + residual, then layer i's norms + q/k/v + RoPE, all batched over B rows (per-row RMSNorm
+    norm + MLP + residual, then layer i's norm + q/k/v + RoPE, all batched over B rows (per-row RMSNorm
     inside the graph). Between segments, per request and eager: KV append + decode attention (lengths
-    differ per request, so this part stays outside the graphs). Same ops as BatchedDecoder.run, so the
+    differ per request, so this part stays outside the graphs). Same ops as BatchedDecoder.run_eager, so the
     same bit-identity argument holds; checked against single decodes by the warmup self-test."""
 
     def __init__(self, dec: BatchedDecoder, B: int, fused: frozenset, eager: bool = False):
@@ -156,6 +170,7 @@ class BatchedSegmentRunner:
         return torch.cat([self.l._rms(h[i:i + 1], w, self.fused) for i in range(self.B)])
 
     def _pre(self, i, h):
+        """Layer i up to attention. Returns ((q, fp32 scaled q), new key rows, new value rows)."""
         l, B = self.l, self.B
         ln1, wq, bq, wk, bk, wv, bv = l.layers[i][:7]
         x = self._rms_rows(h, ln1).view(B, self.D)
@@ -171,6 +186,7 @@ class BatchedSegmentRunner:
         return (qr, qf), k_rows, v_rows
 
     def _post(self, i, h_res, O):
+        """Rest of layer i after attention; O [B, D] holds the attention outputs of the B requests."""
         l, B, D = self.l, self.B, self.D
         wo, ln2, wg, wu, wd = l.layers[i][7:]
         h = h_res + self.d._lin(O, wo, None, "o_proj").view(B, 1, D)
@@ -179,6 +195,7 @@ class BatchedSegmentRunner:
         return h + self.d._lin(a, wd, None, "down_proj").view(B, 1, D)
 
     def _seg(self, i):
+        """The operations of segment i; the last segment also gives the logits and the argmax."""
         l, B, n = self.l, self.B, self.n
         if i == 0:
             h = F.embedding(self.ids, l.embed)
@@ -198,6 +215,7 @@ class BatchedSegmentRunner:
 
     @torch.inference_mode()
     def _capture(self):
+        """Record all segments, in the same way as graphs.SegmentRunner._capture."""
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
@@ -220,6 +238,7 @@ class BatchedSegmentRunner:
 
     @torch.inference_mode()
     def run(self, caches: list, toks: list[int]):
+        """One batched decode. Returns the runner's own (argmax, logits) buffers; the next run overwrites them."""
         l, B, D = self.l, self.B, self.D
         self.ids.copy_(torch.tensor(toks, dtype=torch.long).view(B, 1))
         self.pos.copy_(torch.tensor([c.get_seq_length() for c in caches], dtype=torch.long).view(B, 1))

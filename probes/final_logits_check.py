@@ -1,12 +1,14 @@
-"""T4 probe: does the final-chunk logits convention matter, and is the engine exact under both?
+"""Does it matter how the oracle computes the final chunk's logits, and is the engine exact both ways?
 
 1. For prompts of many lengths, compare the last-row logits of a final prefill chunk computed
    (a) with the default Transformers call (lm_head on every row) and (b) with logits_to_keep=1.
-   Count bitwise-different rows, argmax differences, and whole 16-token greedy sequences that differ.
-2. With TC_FINAL_LOGITS=last: warmup selftest result and exactness of the optimized engine against
+   Count bitwise-different rows, first-token differences, and 16-token greedy sequences that differ.
+2. With TC_FINAL_LOGITS=last: warmup self-test result and exactness of the optimized engine against
    an oracle using the same convention, on a mixed trace.
 
-  python probes/final_logits_check.py      # prints FL lines (JSON)
+  python probes/final_logits_check.py            # needs a T4; prints FL lines (JSON)
+
+Result: evidence/r5_overlap_and_logits.md; probes/logits_flip.py counts token flips on more prompts.
 """
 import json
 import os
