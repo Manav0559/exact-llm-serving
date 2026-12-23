@@ -1,4 +1,4 @@
-# r31: batched decode (TC_BATCH) stress A/B on one Colab T4 (3 Dec, in progress)
+# r31: batched decode (TC_BATCH) stress A/B on one Colab T4 (3 Dec)
 
 ## Round timing (probes/batched_decode_check.py; singles via CUDA graphs vs one batched round, ms)
 

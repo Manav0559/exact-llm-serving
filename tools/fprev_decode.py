@@ -1,11 +1,14 @@
-"""Decode the FPRev probe's text output (FP / FPB lines copied from a notebook or log) into
-evidence/fprev/merges_<shape>.json  {"shape", "leaves", "merges": [[l, r], ...], "bias_mode", "sha256", "validate"}.
+"""Turn the text output of probes/fprev_gemv.py into merge-list files.
 
-  python tools/fprev_decode.py LOG.txt [--out evidence/fprev]
+Reads the FP / FPB lines (copied from a notebook or log) and writes merges_<shape>.json:
+{"shape", "leaves", "merges": [[l, r], ...], "bias_mode", "sha256", "validate"}.
+
+  python tools/fprev_decode.py LOG.txt [--out evidence/fprev]        # CPU only
 
 The sha256 printed by the probe (over the raw uint16 merge array) must match, else nothing is written.
 bias_mode: "leaf" if the bias is a tree leaf (id = K), else the single exact epilogue variant from validation
 ("post32" / "post16"), "none" for bias-free shapes; null if validation found no exact variant.
+Background: evidence/r26_fprev_stage1.md. The committed lists in evidence/fprev/ come from tools/fprev_rebuild.py.
 """
 import argparse
 import base64

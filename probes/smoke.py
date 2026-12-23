@@ -1,9 +1,15 @@
-"""T4 smoke test + first numerics probe.
+"""First T4 run: does the environment work, how long do forwards take, and does batching change fp16 results?
 
 1. Environment: GPU name/capability, pinned versions.
 2. Oracle tokens for every public request (saved as development ground truth).
-3. Forward timings: solo decode, solo 128-chunk prefill, batched decode/prefill.
-4. Bit-identity probes: does batching / chunk size / logits_to_keep change fp16 logits?
+3. Forward timings: solo decode, solo 128-token chunk, batched decode/prefill.
+4. Bit identity: do stock batching, the chunk size or logits_to_keep change the fp16 logits?
+
+  TC_OUT=results/smoke python probes/smoke.py    # needs a T4; run from the repository root
+
+Prints "[name] value" lines and writes smoke.json to TC_OUT (default: Kaggle's /kaggle/working/out).
+Its finding (stock batching flips tokens, so every forward must keep the oracle's shape) is the first row of
+evidence/INDEX.md; the raw log is not in the repository.
 """
 import json
 import os
@@ -61,7 +67,7 @@ def main():
     (OUT / "public-inputs.json").write_text(json.dumps(inputs))
     log("eos_id", tok.eos_token_id)
 
-    # ---- oracle ground truth for the public traces
+    # oracle tokens for the public traces
     t = time.time()
     oracle = {}
     for fam in ("burst", "pressure"):
@@ -77,7 +83,7 @@ def main():
     prompts = [r["prompt_ids"] for r in inputs["burst"]]
     p512 = next(p for p in prompts if len(p) == 512)
     try:
-    # ---- timings
+        # timings
         def solo_decode(ctx):
             cache = new_cache(model)
             with torch.inference_mode():
@@ -121,9 +127,10 @@ def main():
                     for lay in cache.layers:
                         lay.keys, lay.values = lay.keys[:, :, :ctx], lay.values[:, :, :ctx]
             return f
+
         for B in (2, 4, 8):
             tm[f"decode_B{B}_ctx128"] = sync_ms(batched_decode(B))
-        # host overhead estimate: same decode with a CPU-side profiler-free measure (launch only)
+        # host time per decode: launch only, without waiting for the GPU
         f = solo_decode(128)
         torch.cuda.synchronize()
         t = time.perf_counter()
@@ -137,7 +144,7 @@ def main():
         log('error_section_1', repr(ex))
 
     try:
-    # ---- probe A: GEMM row invariance for the model's linear shapes
+        # probe A: does a Linear give the same row when other rows are in the batch?
         g = torch.Generator(device="cuda").manual_seed(0)
         gemm = {}
         lay0 = model.model.layers[0]
@@ -159,7 +166,7 @@ def main():
         log('error_section_2', repr(ex))
 
     try:
-    # ---- probe B: whole-model batch invariance (equal lengths, no padding), teacher forced
+        # probe B: the same for the whole model (equal lengths, no padding), teacher forced
         with torch.inference_mode():
             P = [p[:CHUNK] for p in prompts[:8]]
             steps = 16
@@ -192,7 +199,7 @@ def main():
                     max_abs=float((bl.float() - solo[:B].float()).abs().max().item()))
             log("batch_invariance", batch_res)
 
-            # ---- probe C: chunk size / logits_to_keep on a 512 prompt
+            # probe C: chunk size and logits_to_keep on a 512-token prompt
             def final_logits(chunk, keep=None):
                 cache = new_cache(model)
                 last = None
@@ -205,7 +212,7 @@ def main():
             log("chunk_invariance", {str(c): bool(torch.equal(final_logits(c), ref)) for c in (64, 256, 512)}
                 | {"keep1_vs_default": bool(torch.equal(final_logits(128, keep=1), ref))})
 
-            # ---- probe D: top-2 margin distribution on oracle positions (how fragile is argmax?)
+            # probe D: gap between the two largest logits (how easily can a token flip?)
             margins = []
             for p in P:
                 cache = new_cache(model)

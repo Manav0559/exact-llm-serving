@@ -1,11 +1,13 @@
-"""T4 probe: cached expanded K/V for masked prefill chunks (twoclocks/lean.py: cached_chunk_kv) vs repeat_kv.
+"""Would caching the expanded K/V of prefill chunks (twoclocks/lean.py: cached_chunk_kv) save time, exactly?
 
 1. Model level: FastExecutor with chunk_kv on/off, prompts of 129..900 tokens (2..8 chunks, full and
    partial final chunks): final-chunk logits and every layer's KV cache must be bit-identical; first 20
    tokens must equal the Transformers oracle.
 2. Timing: 12 interleaved ABBA pairs of a 768-token prefill (6 chunks), ms per prefill.
 
-  python probes/chunk_kv_check.py          # prints CK lines (JSON)
+  python probes/chunk_kv_check.py                # needs a T4; prints CK lines (JSON)
+
+Result: evidence/r9_chunk_kv.md (exact, no measurable gain, so it is off by default).
 """
 import json
 import random

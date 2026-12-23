@@ -1,10 +1,14 @@
-"""T4 sweep of launch configurations for twoclocks.triton_gemv.batched_linear (none of them changes the
-summation order): block_n {4,8,16} x num_warps {2,4,8} x unroll {2,4} (18 per shape), B = 8.
-Each config is first checked bit for bit against F.linear on ~500 rows (re-verify the winner with the full
-batched_gemv_check), then timed
-(CUDA events, median of 50). Prints the fastest exact config per shape.
+"""Which launch configuration makes batched_linear (twoclocks/triton_gemv.py) fastest at B = 8?
 
-  python probes/batched_gemv_tune.py           # prints BT lines (JSON)
+Sweeps block_n {4, 8, 16} x num_warps {2, 4, 8} x unroll {2, 4} for six Linear shapes. None of these changes
+the summation order. Each configuration is first compared bit for bit with F.linear (504 rows; 64 for lm_head),
+then timed (CUDA events, median of 50). Prints the fastest exact configuration per shape; check a new winner
+again with probes/batched_gemv_check.py.
+
+  python probes/batched_gemv_tune.py             # needs a T4; prints BT lines (JSON)
+
+Results: evidence/r30_stage3_batched_decode_t4.md (sweep), evidence/r31_batched_decode_stress_ab.md (effect on
+the round). The chosen values are TUNED in twoclocks/triton_gemv.py.
 """
 import itertools
 import json

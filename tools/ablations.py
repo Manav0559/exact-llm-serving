@@ -1,9 +1,13 @@
-"""Single-mechanism ablations for the report's controlled comparison (supplementary to the default ablation, which
-replaces the whole fast executor). Each run keeps everything else of the optimized variant and switches off one
-mechanism with TC_ABLATE, on both public workloads, three trials each, written under results/abl_<name>/.
+"""How much does each single mechanism contribute?
 
-  python tools/ablations.py                       # batch and prefix
+Runs tools/practice.py once per mechanism with TC_ABLATE set: the ablation variant keeps everything else of the
+optimized engine and switches off only that mechanism. Both public workloads, three trials per variant, written
+to results/abl_<name>/. (The default ablation in results/ replaces the whole fast executor.)
+
+  python tools/ablations.py                      # needs a T4; batch and prefix
   python tools/ablations.py --which batch prefix executor
+
+Results: results/abl_batch/, results/abl_prefix/ (Colab T4); evidence/r47_single_ablations.md (earlier Kaggle run).
 """
 import argparse
 import os

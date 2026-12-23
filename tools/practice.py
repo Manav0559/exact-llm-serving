@@ -1,12 +1,16 @@
-"""Public practice experiment -> results/practice.json (raw) + results/summary.json + results/traces.json.
+"""Run the public practice experiment and write practice.json (raw), summary.json and traces.json to results/.
 
-  python tools/practice.py                       # on a Colab T4, from the repo root
-  python tools/practice.py --trials 1 --quick    # smoke run
+  python tools/practice.py                       # needs a T4; run after kit/benchmark/setup_t4.py
+  python tools/practice.py --trials 1 --tag try  # short run, written to results/try/
 
-Variants: baseline (published reference engine), optimized and ablation (via submission.make_engine).
+Variants: baseline (published reference engine), optimized and ablation. Every trial builds a fresh engine and
+is checked against the oracle (one request at a time through the Transformers forward).
+Check the output with tools/check_results.py. The official run is in results/.
 """
 import argparse
 import json
+import os
+import platform
 import sys
 import time
 from pathlib import Path
@@ -57,8 +61,6 @@ def main():
               for w in a.workloads for r in inputs[w]}
     print(f"oracle computed in {time.time() - t:.1f}s", flush=True)
 
-    import os
-    import platform
     cpu = platform.processor() or ""
     try:
         cpu = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))

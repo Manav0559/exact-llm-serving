@@ -1,10 +1,15 @@
-"""Build a self-contained Colab notebook (repo HEAD embedded as base64) for one T4 experiment round.
+"""Build a self-contained Colab notebook (repository HEAD embedded as base64) for one T4 round.
 
-  python tools/make_colab.py OUT.ipynb --exp "dl150:TC_POLICY=deadline TC_GAP_MS=150" --exp "rp1:TC_POLICY=roundplus"
+  python tools/make_colab.py OUT.ipynb --official                    # practice run, then download results.zip
+  python tools/make_colab.py OUT.ipynb --exp "dl150:TC_POLICY=deadline TC_GAP_MS=150"
+  python tools/make_colab.py OUT.ipynb --no-main --no-probe --run "python probes/batch_edges.py"
 
-The notebook: checks the GPU, unpacks the code, installs the pinned stack, runs probes/lean_check.py,
-runs the main practice experiment (baseline/optimized/ablation, 3 trials), then each extra experiment
-(optimized only, 3 trials, its env), and prints TCRESULT lines scored against the main baseline.
+The default notebook checks the GPU, unpacks the code, installs the pinned stack, runs probes/lean_check.py and
+the practice experiment (baseline/optimized/ablation), then each --exp (optimized only, with its environment
+variables), and prints TCRESULT lines scored against the main baseline.
+
+Runs on any machine with git; only committed code is embedded. The intermediate src.zip is written to TC_COLAB_DIR
+(default: ../06_colab next to the repository, which must exist).
 """
 import argparse
 import base64

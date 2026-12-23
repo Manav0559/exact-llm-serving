@@ -1,10 +1,10 @@
-"""Figure and table from the single-mechanism ablation summaries (data only, no prose).
+"""Draw the single-mechanism ablations: one figure and one table from the abl_*/summary.json files.
 
-  python tools/ablation_figure.py                          # reads results/abl_*/summary.json, writes results/figures/
+  python tools/ablation_figure.py                # reads results/abl_*/, writes results/figures/
   python tools/ablation_figure.py --runs evidence/r47_single_ablations --out evidence/r47_single_ablations/figures
 
-Each abl_<name>/summary.json comes from tools/ablations.py (TC_ABLATE=<name>, 3 trials per variant).
-Baseline and optimized are pooled over all runs; each ablation is its own run.
+CPU only; needs matplotlib. Each abl_<name>/summary.json comes from tools/ablations.py (TC_ABLATE=<name>, 3 trials
+per variant). Baseline and optimized are pooled over all runs; each ablation is its own run.
 Outputs: ablations.png (median with min-max over trials), ablations.csv (one row per workload and variant).
 """
 import argparse

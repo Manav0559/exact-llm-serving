@@ -1,16 +1,26 @@
-"""T4 check of the self-test time budget and out-of-memory cleanup (branch selftest-budget).
+"""Does the warmup self-test fall back correctly when its time budget is used up or a tier runs out of memory?
 
-  python probes/selftest_budget.py
-Three fresh-cache cases on the real model, each followed by an exact replay of one envelope trace (vocab 151643,
-oracle on the GPU): (a) normal: tier 1 passes, engine fast/batch; (b) tier 1 fails by injection with budget 0:
-the engine must use "solo"; (c) tier 1 raises OutOfMemoryError by injection: graphs freed, next tier
-fast/batch/nobatch. Prints SB lines (JSON).
+Three cases on the real model, each with a fresh self-test cache and followed by an exact replay of one Pressure
+trace at the official bounds:
+  normal    : tier 1 passes, the engine uses fast/batch;
+  budget0   : tier 1 fails by injection with budget 0, the engine must use "solo";
+  oom_tier1 : tier 1 raises OutOfMemoryError by injection, graphs are freed and the next tier is used.
+
+  python probes/selftest_budget.py               # needs a T4; prints SB lines (JSON)
+
+Result: evidence/r44_selftest_budget.md
 """
-import json, os, random, sys, time
+import json
+import os
+import random
+import sys
+import time
+from types import SimpleNamespace
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tests")]
 import torch  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
+
 from twoclocks import driver, graphs, selftest, variants  # noqa: E402
 from twoclocks.model import load_target, oracle_tokens  # noqa: E402
 from test_engine import envelope_trace  # noqa: E402
@@ -30,7 +40,10 @@ def case(name, fake=None, budget=None):
     if fake:
         selftest.fast_selftest = fake
     try:
-        t = time.time(); eng = submission.make_engine(ctx, "optimized"); torch.cuda.synchronize(); warm = time.time() - t
+        t = time.time()
+        eng = submission.make_engine(ctx, "optimized")
+        torch.cuda.synchronize()
+        warm = time.time() - t
     finally:
         selftest.fast_selftest = real
         os.environ.pop("TC_SELFTEST_BUDGET_S", None)

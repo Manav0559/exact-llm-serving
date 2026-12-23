@@ -1,14 +1,15 @@
-"""Rebuild the T4 cuBLAS M=1 summation trees found by probes/fprev_gemv.py (evidence r26) from their structure,
-and verify them bit for bit against the probe's printed sha256 (the same LCA -> build_merges path as on the T4).
+"""Rebuild the summation trees measured on the T4 (k_proj, q_proj) from their structure and check their sha256.
 
-  python tools/fprev_rebuild.py            # writes evidence/fprev/merges_{k_proj,q_proj}.json if the hashes match
+  python tools/fprev_rebuild.py                  # CPU only; writes evidence/fprev/merges_{k_proj,q_proj}.json
+                                                 # if the hashes match the ones printed on the T4
 
 k_proj (gemvx, block 32x4, K=1536): 32 lanes; lane l chains l, l+32, ..., l+1504 sequentially (48 terms);
   then a shuffle-down tree: lane l += lane l+16, +8, +4, +2, +1 (result in lane 0).
 q_proj (gemv2T_kernel_val, 128 threads, K=1536): 16 lanes per row; K in 3 segments of 512; in segment s lane l
   chains s*512 + l, +16, ... (32 terms, fresh accumulator); per lane (seg0 + seg1) + seg2; then the 16 lane sums
   are added in order: ((lane0 + lane1) + lane2) + ... + lane15.
-Both: bias (q/k/v) added once after the root in fp32, then one fp16 rounding (bias_mode "post32").
+Both: the bias is added once after the root in fp32, then one fp16 rounding (bias_mode "post32").
+Background: evidence/r26_fprev_stage1.md.
 """
 import hashlib
 import json

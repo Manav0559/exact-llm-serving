@@ -1,8 +1,9 @@
-"""Compare scheduling policies in virtual time (no GPU).
+"""How do the scheduling policies compare on the public and random traces? (virtual time)
 
-  /opt/miniconda3/envs/tc/bin/python tools/sim_policies.py [--fast-decode 12 --fast-chunk 25 ...]
+  python tools/sim_policies.py [--fast-decode 12 --fast-chunk 25 ...]        # CPU only
 
-Baseline runs with reference (Transformers) costs; optimized runs with fast-path costs.
+The baseline runs with the reference engine's costs, the policies with the fast path's costs. The default costs
+are early estimates; tools/diag_traces.py uses T4-measured costs and gave the numbers in evidence/.
 """
 import argparse
 import json

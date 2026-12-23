@@ -48,17 +48,8 @@ def ctx_for(model, device="cpu"):
     return SimpleNamespace(target=model, device=device, eos_id=0, max_active=8)
 
 
-def make(variant, model, device="cpu"):
-    import submission
-    return lambda: submission.make_engine(ctx_for(model, device), variant)
-
-
-def make_baseline(model, device="cpu"):
-    from twoclocks.variants import make_variant
-    return lambda: make_variant(ctx_for(model, device), "baseline")
-
-
 def test_canary():
+    """Every variant commits the tokens expected by the official adapter canary (kit/adapter-canary.json)."""
     c = json.loads((ROOT / "kit/adapter-canary.json").read_text())
     for factory in ("baseline", "optimized", "ablation"):
         m = FakeCanaryModel(c["next_token_logits"])
@@ -93,6 +84,7 @@ def check_exact(model, reqs, factory, pressure=False):
 
 
 def test_exact_random():
+    """Random Burst workloads, with and without shared prefixes: every variant matches the oracle."""
     model = tiny_model()
     rng = random.Random(1)
     for trial in range(4):
@@ -103,6 +95,8 @@ def test_exact_random():
 
 
 def test_pressure_trigger_and_queue():
+    """Pressure traces: the other requests are released only after the trigger, 12 requests queue for 8 slots,
+    and every output matches the oracle."""
     model = tiny_model(2)
     rng = random.Random(3)
     steady = [dict(request_id=f"s{i}", arrival_ms=0, prompt_ids=[rng.randrange(512) for _ in range(40)],
@@ -144,6 +138,7 @@ def envelope_trace(rng, pressure, vocab=512):
 
 
 def test_envelope_stress():
+    """Traces at the official input bounds (see envelope_trace), Burst and Pressure: every variant is exact."""
     from twoclocks.variants import make_variant
     model = tiny_model(11)
     rng = random.Random(12)
@@ -155,6 +150,7 @@ def test_envelope_stress():
 
 
 def test_fast_executor_is_used_and_prefix_hits():
+    """The optimized variant runs the fast executor, and repeated prompts are served from the prefix store."""
     from twoclocks.engine import FastExecutor
     from twoclocks.variants import make_variant
     model = tiny_model(4)
@@ -183,6 +179,7 @@ def test_segment_runner_eager_matches_transformers():
 
 
 def test_variants_with_eager_runners_exact():
+    """The graph runners' code, run eagerly on the CPU inside the engine, stays exact on official-bounds traces."""
     import os
     from twoclocks.variants import make_variant
     os.environ["TC_EXECUTOR"] = "fast-eager"
@@ -192,9 +189,8 @@ def test_variants_with_eager_runners_exact():
         for t in range(3):
             pressure = t == 1
             reqs = envelope_trace(rng, pressure)
-            eng_counters = {}
             for name in ("optimized", "ablation"):
-                rec = check_exact(model, reqs, lambda: make_variant(ctx_for(model), name), pressure=pressure)
+                check_exact(model, reqs, lambda: make_variant(ctx_for(model), name), pressure=pressure)
             e = make_variant(ctx_for(model), "optimized")
             assert e.counters["fast_selftest"] == "ok", e.counters
     finally:
@@ -271,7 +267,7 @@ def test_follower_mode_exact():
                 for name in ("optimized", "ablation"):
                     check_exact(model, reqs, lambda: make_variant(ctx_for(model), name))
                 e = make_variant(ctx_for(model), "optimized")
-                rec = driver.run_replay(e, reqs)
+                driver.run_replay(e, reqs)
                 assert e.counters["follower_tokens"] > 0, e.counters
             finally:
                 os.environ.pop("TC_EXECUTOR", None)
@@ -523,16 +519,16 @@ def test_batched_decode_plumbing_exact():
         os.environ["TC_EXECUTOR"] = spec
         os.environ["TC_BATCH"] = "2"
         try:
-          with sdpa_kernel([SDPBackend.MATH]):   # cached decode attention mirrors the math backend (CPU)
-            _SELFTEST.clear()
-            check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
-            check_exact(model, envelope_trace(rng, True), lambda: make_variant(ctx_for(model), "optimized"),
-                        pressure=True)
-            e = make_variant(ctx_for(model), "optimized")
-            assert e.counters["fast_selftest"] == "ok" and e.exec.batched is not None, e.counters
-            assert e.exec.dec_attn == ("decattn" in spec), e.counters
-            driver.run_replay(e, reqs)
-            assert e.counters.get("batched_rounds", 0) > 0, e.counters
+            with sdpa_kernel([SDPBackend.MATH]):   # cached decode attention mirrors the math backend (CPU)
+                _SELFTEST.clear()
+                check_exact(model, reqs, lambda: make_variant(ctx_for(model), "optimized"))
+                check_exact(model, envelope_trace(rng, True), lambda: make_variant(ctx_for(model), "optimized"),
+                            pressure=True)
+                e = make_variant(ctx_for(model), "optimized")
+                assert e.counters["fast_selftest"] == "ok" and e.exec.batched is not None, e.counters
+                assert e.exec.dec_attn == ("decattn" in spec), e.counters
+                driver.run_replay(e, reqs)
+                assert e.counters.get("batched_rounds", 0) > 0, e.counters
         finally:
             os.environ.pop("TC_EXECUTOR", None)
             os.environ.pop("TC_BATCH", None)
@@ -603,8 +599,6 @@ def test_selftest_budget_falls_back_to_solo():
 
 def test_selftest_oom_frees_graphs_and_continues():
     """An out-of-memory error in one tier drops captured graphs and the next tier is tried."""
-    import os
-    import torch
     from twoclocks import graphs, selftest, variants
     from twoclocks.variants import make_variant
     real = selftest.fast_selftest

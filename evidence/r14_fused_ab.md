@@ -9,16 +9,16 @@ First-hit: worst first-replay excess 13.3 ms (fused) vs 10.0 ms (unfused): same 
 
 | stress seed 2 trace | family | n | unfused | fused |
 |---|---|---|---|---|
-| 0 burst 1 11.63 11.35 |  |  |  |  |
-| 1 pressure 14 16.89 19.60 |  |  |  |  |
-| 2 burst 23 19.02 20.00 |  |  |  |  |
-| 3 pressure 23 17.81 19.10 |  |  |  |  |
-| 4 burst 6 16.25 17.92 |  |  |  |  |
-| 5 pressure 7 16.45 17.97 |  |  |  |  |
-| 6 burst 4 16.69 18.90 |  |  |  |  |
-| 7 pressure 17 17.88 19.39 |  |  |  |  |
-| 8 burst 16 18.75 20.00 |  |  |  |  |
-| 9 pressure 23 17.58 18.12 |  |  |  |  |
+| 0 | burst | 1 | 11.63 | 11.35 |
+| 1 | pressure | 14 | 16.89 | 19.60 |
+| 2 | burst | 23 | 19.02 | 20.00 |
+| 3 | pressure | 23 | 17.81 | 19.10 |
+| 4 | burst | 6 | 16.25 | 17.92 |
+| 5 | pressure | 7 | 16.45 | 17.97 |
+| 6 | burst | 4 | 16.69 | 18.90 |
+| 7 | pressure | 17 | 17.88 | 19.39 |
+| 8 | burst | 16 | 18.75 | 20.00 |
+| 9 | pressure | 23 | 17.58 | 18.12 |
 | **mean** | burst | | **16.47** | **17.64** |
 | **mean** | pressure | | **17.32** | **18.84** |
 

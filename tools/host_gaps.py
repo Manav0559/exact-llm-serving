@@ -1,12 +1,15 @@
-"""Host overhead between forwards, from an unprofiled practice run's engine traces.
+"""How much of a replay is host time between forwards? (from the traces of an unprofiled practice run)
 
-The engine appends (t_ms, action, rid) after every forward ("D" decode, "P" prefill chunk), where t is
-taken after the forward's result is host-ready. So consecutive entries differ by: forward GPU time +
-host work in between (scheduler, emit, Python, driver step loop, waiting for arrivals).
-This tool reports, per transition type, the median and p90 interval, and the excess over the fastest
-intervals of the same type (a lower bound on the forward's own time), summed per replay.
+The engine records (t_ms, action, request_id) after every forward ("D" decode, "P" prefill chunk), once the
+result has reached the host. The interval between two entries is the forward's GPU time plus the host work in
+between (scheduler, emit, Python, driver loop, waiting for arrivals). For each forward type this prints the
+median and p90 interval and the excess over the ~5th percentile, summed per replay.
 
-  python tools/host_gaps.py [--results results]
+  python tools/host_gaps.py [--results results] [--variant optimized]        # CPU only; reads traces.json
+
+Use it on runs without batched decode (TC_BATCH=0), such as the one in evidence/r8_ab_end_to_end.md (4-5% host
+time). A batched round writes one "D" entry per request at the same moment, so on batched runs, including results/,
+the "D" excess is not host time.
 """
 import argparse
 import json

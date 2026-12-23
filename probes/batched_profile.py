@@ -1,12 +1,13 @@
-"""T4: why is the batched round at B=8 slower than B=6? Profile one batched decode round per B (CUDA events
-around each graph segment and each per-row attention phase, plus the torch profiler's kernel totals).
+"""Where does the time of one batched decode round go: GPU kernels, host work or idle GPU?
 
-Per B in (4, 6, 8), after warmup and 5 steady rounds (prompts of 400 tokens):
-  - wall ms per round; GPU ms inside graph segments; GPU ms inside per-row attention phases; idle ms;
-  - host ms spent issuing the per-row phase (perf_counter around the Python loop);
-  - top kernels by total GPU time in one round.
+For B in (4, 6, 8), prompts of 400 tokens, after 5 warm rounds:
+  - wall ms per round, and GPU ms inside the graph segments (CUDA events);
+  - host ms of the per-row KV-append / attention phase (rounds run with the graph replays switched off);
+  - GPU kernel ms and the top kernels from the torch profiler; idle = wall - kernel time.
 
-  python probes/batched_profile.py          # prints BP lines (JSON)
+  python probes/batched_profile.py               # needs a T4; prints BP lines (JSON)
+
+Results: evidence/r32_final_reverify_batch_default.md (shipped round), evidence/r33_batched_append_t4.md (branch).
 """
 import json
 import random
@@ -50,8 +51,8 @@ def main():
         for _ in range(5):
             am = ex.run_batched(rs, toks)
             toks = [int(x) for x in am.tolist()]
-        # instrumented round: events around segments and per-row phases
-        seg_ms, row_gpu_ms, row_host_ms = [], [], []
+        # timed rounds with CUDA events around every graph segment
+        seg_ms = []
         orig_replay = runner._replay
 
         def replay(i, _o=orig_replay):

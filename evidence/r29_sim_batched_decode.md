@@ -1,7 +1,8 @@
 # r29: expected value of exact batched decode (simulation, 3 Dec 2026)
 
 `tools/diag_traces.py --seeds 1 2 3 --traces 10 --fast 17.5,25.7 --base <machine> --policies round batched:T[,scale]`
-(30 traces; cost model `BatchedRoundSim` from the T4 measurements in r28: batched GEMVs ~3.1x one cuBLAS M=1 at B=1
+(30 traces; cost model `BatchedRoundSim` from the T4 measurements in
+r28 and `r29_batched_gemv_b1_lmhead.md`: batched GEMVs ~3.1x one cuBLAS M=1 at B=1
 and ~3.5x at B=8, lm_head 4.5 -> 9.0 ms, per-row non-GEMM work 3 ms + 4 ms per 1k context; all decodes of a round
 run as one batched forward when at least T requests are decoding, commits in admission order, then the chunk).
 

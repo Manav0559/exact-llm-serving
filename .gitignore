@@ -1,4 +1,5 @@
 __pycache__/
-runs/
 *.pyc
+.DS_Store
+runs/
 public-inputs.json

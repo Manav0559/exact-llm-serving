@@ -1,10 +1,9 @@
-"""Fresh run of the optimized adapter on one small trace, with an independent oracle check and the
-timestamp records, printed per request.
+"""Replay one small trace with the optimized engine and print, per request, exactness and timestamps.
 
-  python tools/live_check.py                          # mini-trace derived from the public workloads
+  python tools/live_check.py                          # needs a T4; mini-trace from the public workloads
   python tools/live_check.py --trace FILE             # any trace file (see formats below)
   python tools/live_check.py --trace FILE --baseline  # also run the baseline for comparison
-  python tools/live_check.py --tiny                   # CPU smoke run on a tiny random model
+  python tools/live_check.py --tiny --out /tmp/live.json    # CPU: tiny random model
 
 Trace formats accepted by --trace:
   - tokenized inputs: {"burst": [request, ...], "pressure": [request, ...]} (as written by
@@ -14,10 +13,10 @@ Trace formats accepted by --trace:
 A workload whose requests carry steady=true is replayed with the Pressure trigger (the first 4th-token
 commit of a steady stream releases the other requests at trigger + arrival_ms).
 
-The default mini-trace (our approximation of the organizers' description: four short burst requests,
-then four steady streams followed by two long prompts): burst = the four shortest public Burst
-requests; pressure = the four public steady streams plus the first two long Pressure prompts.
-Writes everything to results/live/live_check.json.
+The default mini-trace approximates the one described in kit/evaluation.md: the four shortest public Burst
+requests; then the four public steady streams plus the first two long Pressure prompts.
+Writes results/live/live_check.json unless --out is given. Exit code 1 if an optimized output is not exact.
+Results: results/live/ (Colab T4); evidence/r46_live_check.md (Kaggle rehearsal).
 """
 import argparse
 import json

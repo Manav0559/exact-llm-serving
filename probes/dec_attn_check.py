@@ -1,14 +1,15 @@
-"""T4 probe: cached decode attention (twoclocks/lean.py: cached_decode_attention) vs the stock call.
+"""Is cached decode attention (twoclocks/lean.py: cached_decode_attention) bit-identical to the stock call?
 
-1. Op level: for S = 1 .. 1100 (incremental appends, rebuilds at random points, growth boundaries),
-   compare against F.scaled_dot_product_attention(q, k, v, enable_gqa=True) with PyTorch's default
-   backend choice (what the oracle calls), bit for bit. Also reports which backend the stock call used.
+1. Op level: lengths up to 1100 (one-row appends, rebuilds at random points, buffer growth), compared with
+   F.scaled_dot_product_attention(q, k, v, enable_gqa=True), the call the oracle makes.
 2. Model level: FastExecutor with and without cached attention, teacher-forced on the stock path's
-   tokens, for several prompt lengths and 140 decodes each: every decode's full logits row must be
+   tokens, for 8 prompt lengths and 140 decodes each: every decode's full logits row must be
    identical; tokens must equal the Transformers oracle.
-3. Timing: interleaved ABBA pairs (>= 10) of 60 decodes after a 768-token prompt, per-decode ms.
+3. Timing: 12 interleaved ABBA pairs of 60 decodes after a 768-token prompt, per-decode ms.
 
-  python probes/dec_attn_check.py          # prints DA lines (JSON)
+  python probes/dec_attn_check.py                # needs a T4; prints DA lines (JSON)
+
+Result: evidence/r8_dec_attn.md
 """
 import json
 import random

@@ -1,13 +1,16 @@
-"""T4 probe: overlap one 128-token prefill chunk (stream S1) with 1-4 single-request decodes (stream S2).
+"""Can a prefill chunk and decodes overlap on two CUDA streams, exactly, and does that shorten a round?
 
-Every forward keeps its oracle shape (B=1, its own KV cache, same kernels); only the timing on the GPU
-changes. Checks, against solo runs on the default stream:
+Runs one 128-token prefill chunk (stream S1) with 1-4 single-request decodes (stream S2). Every forward keeps
+its oracle shape (one request, its own KV cache, same kernels); only the timing on the GPU changes. Checks,
+against solo runs on the default stream:
   - each decode's full logits row is bit-identical (teacher-forced with the solo tokens)
   - the chunk request's KV cache (all layers) and final-chunk logits are bit-identical
-across many repetitions with varied launch order, decoder count, stream priority and host jitter.
+across 12 repetitions with varied launch order, decoder count, stream priority and host jitter.
 Then times a "round" (k decodes + one chunk): sequential vs overlapped.
 
-  python probes/overlap_check.py           # prints OVL lines (JSON)
+  python probes/overlap_check.py                 # needs a T4; prints OVL lines (JSON)
+
+Result: evidence/r5_overlap_and_logits.md (exact, only 3-5 ms saved per round, not adopted).
 """
 import json
 import random
@@ -25,7 +28,7 @@ from twoclocks.model import chunk_spans, load_target, new_cache  # noqa: E402
 
 DEC_LENS = (300, 520, 140, 700)
 CHUNK_LEN = 768
-STEPS = 6                      # = number of 128-chunks in the chunk request
+STEPS = 6                      # number of 128-token chunks in the chunk request
 
 
 def out(tag, **kw):
@@ -49,7 +52,7 @@ def main():
             lg = lean.forward(torch.tensor([p[s:e]], device="cuda"), cache, all_logits=True)
         return cache, int(torch.argmax(lg[0, -1]))
 
-    # ---------------- solo references (default stream, one forward at a time)
+    # solo references (default stream, one forward at a time)
     dref_logits, dref_toks = [], []
     for p in dprompts:
         cache, tok = prefill(p)
@@ -116,7 +119,7 @@ def main():
         grave.clear()
         return rows
 
-    # ---------------- bit-identity under overlap
+    # bit identity under overlap
     rng = random.Random(3)
     diffs = dict(decode_rows=0, decode_diff=0, chunk_runs=0, kv_diff=0, logits_diff=0)
     prio = torch.cuda.Stream.priority_range()
@@ -139,7 +142,7 @@ def main():
         diffs["logits_diff"] += int(not torch.equal(g128.logits[0], cref_logits))
     out("identity", **diffs, priority_range=list(prio))
 
-    # ---------------- timing: one round = k decodes + one chunk (ctx grows with step)
+    # timing: one round = k decodes + one chunk (ctx grows with step)
     for k in (1, 2, 3, 4):
         res = {}
         for mode in ("seq", "ovl", "ovl_hp", "ovl_decfirst_hp"):

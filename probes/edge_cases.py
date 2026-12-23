@@ -1,15 +1,17 @@
-"""T4 robustness check: adversarial traces at the edges of the official envelope, on the shipped engine.
+"""Does the engine stay exact, inside the guards and in memory at the edges of the official input bounds?
 
-Each trace: oracle check of every request, baseline + optimized replays, judge-style score, guards, peak
-memory, wall time (90 s limit). Cases:
+Each case runs the baseline and the optimized engine, checks every request against the oracle, and reports
+the judge-style score, guards, peak memory and wall time (the limit is 90 s). Cases:
   same768x24   : 24 requests, the same 768-token prompt, 64 tokens each, all at t=0 (prefix store + queue)
-  ones24       : 24 one-token prompts, 64 tokens each (graph g1 as first chunk; tiny prefills)
+  ones24       : 24 one-token prompts, 64 tokens each
   max_mix      : 24 requests, lengths 1..768 incl. 127/128/129/255/256/257, outputs 1..64, arrivals 0..5000
   nested       : prompts that are prefixes of each other at aligned and non-aligned boundaries
   pressure_max : 4 steady streams (64 tokens) + 20 triggered 768-token prompts at offset 0
-  late_single  : one 700-token request arriving at 5000 ms (driver idle wait, then a cold-ish start)
+  late_single  : one 700-token request arriving at 5000 ms (the engine is idle until then)
 
-  python probes/edge_cases.py               # prints EC lines (JSON)
+  python probes/edge_cases.py                    # needs a T4; prints EC lines (JSON)
+
+Results: evidence/r38_ship_on_kaggle.md (with batched decode), evidence/r22_robust.md (before it).
 """
 import json
 import random

@@ -11,7 +11,7 @@ per request is attention's matmul, softmax, matmul. Optional fp32 AV staging (`T
 - Profile B8: host 94.9 -> 50.5 ms, GPU idle 55.3 -> 20.9 ms.
 - Stress A/B seed 2 vs main (interleaved): all 20 replays exact, guards pass. Pressure ratios up 5/5 (+19-65%),
   Burst batching traces 2 up / 2 down (within the +-25% run-to-run noise); every batching trace capped at 20.
-  Trace 0 never batches (1.37 -> 1.25 is noise). Seed 3: see below.
+  Trace 0 never batches (1.37 -> 1.25 is noise). Seed 3: see `r33_batched_append_t4.md`.
 
 ## Pre-registered test (PROCESS_LOG, written before seed 3) item 4: points on judge-machine models
 `tools/diag_traces.py --seeds 1 2 3 4 5 --traces 10 --fast 17.5,25.7 --base <machine> --policies round batchedm:...`

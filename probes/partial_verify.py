@@ -1,12 +1,14 @@
-"""T4 check of the per-length partial-chunk graph runners (engine.PARTIAL_GRAPH_LENS) as the engine uses them.
+"""Are the per-length partial-chunk graphs (engine.PARTIAL_GRAPH_LENS) exact as the engine uses them?
 
-1. Executor build time and GPU memory with and without partial graphs (first build captures them).
-2. For every M in PARTIAL_GRAPH_LENS: a prompt of M tokens (first chunk) and of 256+M tokens (after past):
-   final logits + all KV bit-identical between FastExecutor with and without partial graphs; first 8
-   tokens equal the Transformers oracle for a subset.
-3. Engine selftest/executor counters.
+1. Executor build time and GPU memory with and without partial graphs (the first build captures them).
+2. For every M in PARTIAL_GRAPH_LENS: a prompt of M tokens (first chunk) and of 256+M tokens (after past);
+   final logits and all KV bit-identical between FastExecutor with and without partial graphs, and the
+   first 8 tokens equal to the Transformers oracle.
+3. Engine self-test and executor counters.
 
-  python probes/partial_verify.py          # prints PV lines (JSON)
+  python probes/partial_verify.py                # needs a T4; prints PV lines (JSON)
+
+Results: evidence/r19_ship.md (oracle check on all 124 cases), evidence/r13_partial_ab.md (first run).
 """
 import json
 import random
@@ -65,12 +67,11 @@ def main():
             res["kv_diff"] += int(not all(torch.equal(x.keys, y.keys) and torch.equal(x.values, y.values)
                                           for x, y in zip(ra.cache.layers, rb.cache.layers)))
             res["cases"] += 1
-            if True:                                  # oracle check for every M
-                toks = [int(tb.item())]
-                for _ in range(7):
-                    toks.append(int(b.run(rb, [toks[-1]]).item()))
-                res["oracle_checked"] += 1
-                res["oracle_mismatch"] += int(oracle_tokens(model, p, 8) != toks)
+            toks = [int(tb.item())]
+            for _ in range(7):
+                toks.append(int(b.run(rb, [toks[-1]]).item()))
+            res["oracle_checked"] += 1
+            res["oracle_mismatch"] += int(oracle_tokens(model, p, 8) != toks)
     out("bitwise", **res)
     from twoclocks.variants import make_variant
     e = make_variant(SimpleNamespace(target=model, device="cuda", eos_id=151643, max_active=8), "optimized")

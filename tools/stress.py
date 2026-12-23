@@ -1,14 +1,18 @@
-"""Stress test inside the official evaluation envelope, on the real target (or a tiny CPU model).
+"""Is the engine exact, inside the guards and fast on random traces at the official input bounds?
 
-For each generated trace: oracle (Transformers, one request at a time) -> baseline replay -> optimized
-replay (fresh engine each, warmup first, peak memory reset). Prints one TCST line per trace with the
-exact fraction, judge-style score and guards, replay time, peak MiB, selftest and prefix counters.
+For each generated trace: oracle (Transformers, one request at a time), baseline replay, optimized replay (fresh
+engine each, warmup first, peak memory reset). Prints one TCST line per trace with the exact fraction,
+judge-style score and guards, replay time, peak MiB, self-test result and counters. Even traces are Burst, odd
+ones Pressure; a seed always gives the same traces.
 
-  python tools/stress.py --traces 10 --seed 1          # Colab T4
-  python tools/stress.py --cpu-tiny --traces 4         # CPU logic check
+  python tools/stress.py --traces 10 --seed 1    # needs a T4
+  python tools/stress.py --cpu-tiny --traces 4   # CPU: tiny random model (exactness; its timings mean nothing)
+
+Results: seeds 2-21, see "Stress seeds" in evidence/INDEX.md.
 """
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -85,7 +89,6 @@ def make_trace(rng, pools, pressure):
 def set_policy(spec):
     """'round' | 'deadline:<G ms>' | 'roundplus:<extra>', optional '+follow' suffix -> the env knobs
     make_variant reads."""
-    import os
     os.environ["TC_FOLLOW"] = "1" if spec.endswith("+follow") else "0"
     spec = spec.replace("+follow", "")
     kind, _, arg = spec.partition(":")

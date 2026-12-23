@@ -1,10 +1,11 @@
-"""Bundle repo sources into one private Kaggle T4 script job, push it, and fetch its output.
+"""Run a repository script as a private Kaggle T4 job and fetch its output (development runs only).
 
-Development only: official measurements come from a Colab T4 (see README).
-
-  python tools/kaggle_job.py push  --slug tc-smoke --entry probes/smoke.py [--args "..."]
+  python tools/kaggle_job.py push   --slug tc-smoke --entry probes/smoke.py [--args "..."]
   python tools/kaggle_job.py status --slug tc-smoke
   python tools/kaggle_job.py fetch  --slug tc-smoke --out runs/tc-smoke
+
+Runs on any machine with the kaggle command line tool logged in; set KAGGLE_USER to your account.
+The Kaggle runs named in evidence/ were made this way. The official results come from a Colab T4 (README.md).
 """
 import argparse
 import base64
@@ -17,7 +18,7 @@ import tarfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-USER = os.environ.get("KAGGLE_USER", "manav000000")
+USER = os.environ.get("KAGGLE_USER") or sys.exit("set KAGGLE_USER to your Kaggle account name")
 DEFAULT_PATHS = ["twoclocks", "probes", "kit", "submission.py", "tools/practice.py"]
 BUILD = Path(os.environ.get("TC_BUILD_DIR", "/tmp/tc-kaggle"))
 

@@ -1,11 +1,13 @@
-"""T4 probe: in-place KV append (twoclocks/lean.py: append_kv) vs torch.cat in the graph runners.
+"""Is the in-place KV append (twoclocks/lean.py: append_kv) bit-identical to torch.cat, and is it faster?
 
 1. Model level: FastExecutor kv_buf on/off, 8 prompt lengths x 300 decodes (crosses buffer growth):
    every logits row (final chunk + decodes) and every layer's KV bit-identical; tokens equal the oracle.
-2. Prefix safety: the engine replays a trace with shared prefixes / repeats with kv_buf on: exact vs oracle.
+2. Prefix safety: the engine replays a trace with shared prefixes and repeats, checked against the oracle.
 3. Timing: 12 ABBA pairs of 60 decodes after a 768-token prompt, and of a 768-token prefill.
 
-  python probes/kvbuf_check.py             # prints KB lines (JSON)
+  python probes/kvbuf_check.py                   # needs a T4; prints KB lines (JSON)
+
+Result: evidence/r15_kvbuf.md
 """
 import json
 import random

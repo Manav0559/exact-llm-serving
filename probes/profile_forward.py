@@ -1,17 +1,20 @@
-"""T4 probe: where does the time of an exact forward go?
+"""Where does the time of an exact forward go?
 
 1. Micro: one request, 768-token prompt (6 graph chunks) then 60 graph decodes, through the
    FastExecutor the engine uses. Per forward: host wall time (synchronized) and the GPU kernel time
    from the profiler, split into GEMM / attention / other kernels / memcpy, plus GPU idle inside the
    forward (wall - union of kernel intervals).
-2. Replay: the public Pressure trace through the optimized engine under the profiler: GPU busy vs
-   idle over the whole replay, i.e. how much host time (scheduler, emit, Python) is exposed.
+2. Replay: the public traces through the optimized engine under the profiler: GPU busy vs idle over the whole
+   replay. The profiler itself adds host time; probes/idle_events.py measures idle without it.
 3. Clocks: SM clock / power / temperature before and after the sustained run.
 
-Pre-registered decision rule: if GPU idle plus non-GEMM, non-attention kernel time is under ~10% of
+Decision rule fixed in advance: if GPU idle plus non-GEMM, non-attention kernel time is under ~10% of
 both the chunk and the decode, the forwards are at their exact floor and latency engineering stops.
 
-  python probes/profile_forward.py         # prints PROF lines (JSON); trace files in results/prof
+  python probes/profile_forward.py               # needs a T4; prints PROF lines (JSON)
+
+Trace files go to TC_OUT (default results/prof).
+Results: evidence/r7_profile.md; evidence/r27_fprev_stage2_all_shapes.md (after the December speed-ups).
 """
 import json
 import os
@@ -119,7 +122,7 @@ def micro(model, ex):
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / "micro.json"
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-        w1, _ = one_request(True)
+        one_request(True)
     prof.export_chrome_trace(str(path))
     ks = kernels(path)
     ev = json.loads(path.read_text())["traceEvents"]

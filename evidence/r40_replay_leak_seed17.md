@@ -6,7 +6,7 @@ Code: ship engine final-3dec-b + `tools/replay_leak.py` (commit cda9a08). Colab 
 
 The judge calls the factory again for every measured replay in the same worker process. This runs 30 replays
 back to back (4-12 requests each, prompts of 1-768 tokens, half sharing a prefix, outputs 1-64; every fourth
-replay is the baseline variant), checks every token against the reference, then frees the engine.
+replay is the ablation variant), checks every token against the reference, then frees the engine.
 
 | | result |
 |---|---|

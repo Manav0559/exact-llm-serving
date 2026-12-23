@@ -1,17 +1,17 @@
-"""Figures and tables from the raw practice results (data only, no prose).
+"""Draw the figures and tables of a practice run from its raw results.
 
   python tools/figures.py                                  # reads results/, writes results/figures/
   python tools/figures.py --results DIR --out DIR
 
-Inputs: practice.json (raw per-trial records), summary.json (per-trial metrics + counters + judge-style
-scores). Steady streams come from the published manifest (kit/public-workloads.json) or --inputs.
-Outputs:
+CPU only; needs matplotlib. Inputs: practice.json (raw per-trial records), summary.json (per-trial metrics +
+counters + judge-style scores). Steady streams come from the published manifest (kit/public-workloads.json) or
+--inputs. Outputs:
   metrics.md / metrics.csv     median metrics per workload and variant, judge-style ratio, points, guards
   counters.md                  engine counters per workload and variant (first trial)
-  per_request.csv              per request and variant: median TTFT, worst gap, exactness
+  per_request.csv              per request and variant: median TTFT, worst gap, token count
   burst_ttft.png               Burst: TTFT per request (median over trials), one dot per variant
   pressure_gaps.png            Pressure: steady-stream inter-token gaps over time, one panel per variant
-                               (median trial by p95 worst gap); trigger and long-prompt releases marked
+                               (median trial by p95 worst gap); trigger and other releases marked
 """
 import argparse
 import csv

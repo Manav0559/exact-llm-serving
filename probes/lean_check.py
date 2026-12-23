@@ -1,7 +1,14 @@
-"""T4 check: are the lean forward and the CUDA-graph decode bit-identical to Transformers, and how fast?
+"""Are the lean forward and the CUDA-graph decode bit-identical to Transformers, and how fast are they?
 
-For every public prompt: run the Transformers path (oracle call pattern) and the candidate path side by
-side on separate caches; compare every logits row / argmax and the final KV caches bitwise.
+For every public prompt (plus five unaligned lengths): run the Transformers path and the candidate paths side by
+side on separate caches; compare every logits row and the final KV caches bit for bit. Then time decodes and
+128-token chunks at fixed context lengths.
+
+  TC_OUT=results/lean python probes/lean_check.py     # needs a T4; run from the repository root
+
+Prints "[name] JSON" lines and writes lean_check.json to TC_OUT (default: Kaggle's /kaggle/working/out).
+This was the first check of the fast path (30 Nov); its raw log is not in the repository. The warmup
+self-test (twoclocks/selftest.py) repeats the comparison on synthetic prompts whenever the engine starts.
 """
 import json
 import os
@@ -65,7 +72,7 @@ def main():
         log("graph_error", repr(ex))
 
     stats = dict(lean_rows=0, lean_diff=0, lean_last_only_diff=0, graph_rows=0, graph_diff=0, kv_diff=0,
-                 graph_chunk_rows=0, graph_chunk_diff=0, token_mismatch_requests=0)
+                 graph_chunk_rows=0, graph_chunk_diff=0)
     for r in reqs:
         p, n_out = r["prompt_ids"], min(r["output_tokens"], 40)
         ch, cl, cg = new_cache(model), new_cache(model), new_cache(model)
@@ -91,10 +98,9 @@ def main():
             stats["lean_rows"] += 1
             stats["lean_diff"] += int(not torch.equal(a, b))
             if gd is not None:
-                am = gd.run([toks[-1]], cg)
+                gd.run([toks[-1]], cg)
                 stats["graph_rows"] += 1
                 stats["graph_diff"] += int(not torch.equal(a[0, -1], gd.logits[0, -1]))
-                stats["token_mismatch_requests"] += 0
             toks.append(int(torch.argmax(a[0, -1])))
         for l1, l2 in zip(ch.layers, cl.layers):
             stats["kv_diff"] += int(not (torch.equal(l1.keys, l2.keys) and torch.equal(l1.values, l2.values)))
@@ -103,7 +109,7 @@ def main():
                 stats["kv_diff"] += int(not (torch.equal(l1.keys, l2.keys) and torch.equal(l1.values, l2.values)))
     log("bit_identity", stats)
 
-    # ---- timings at fixed contexts (cache trimmed back after each step)
+    # timings at fixed contexts (the cache is trimmed back after each step)
     p = inputs["pressure"][-1]["prompt_ids"]
     tm = {}
 
@@ -126,21 +132,11 @@ def main():
                 gd.step(11, cache).item()
             trim()
         return f
+
     for ctx in (128, 512, 768):
         for kind in ("hf", "lean") + (("graph",) if gd is not None else ()):
             tm[f"decode_{kind}_ctx{ctx}"] = ms(mk(kind, ctx))
 
-    def chunk(kind, ctx):
-        def f():
-            cache = new_cache(model)
-            if ctx:
-                lean.forward(torch.tensor([p[:ctx]], device="cuda"), cache, all_logits=False)
-            x = torch.tensor([p[ctx:ctx + 128]], device="cuda")
-            if kind == "hf":
-                model(input_ids=x, past_key_values=cache, use_cache=True).logits[0, -1].argmax().item()
-            else:
-                lean.forward(x, cache, all_logits=False)[0, -1].argmax().item()
-        return f
     def chunk_fixed(kind, ctx):
         cache = new_cache(model)
         if ctx:
@@ -158,10 +154,11 @@ def main():
             for lay in cache.layers:
                 lay.keys, lay.values = lay.keys[:, :, :ctx], lay.values[:, :, :ctx]
         return f
+
     for ctx in (0, 256, 512):
         for kind in ("hf", "lean") + (("graph",) if g128 is not None else ()):
             if ctx == 0 and kind != "hf":
-                continue   # ctx 0 needs an empty cache each time; covered by the hf number + incl_setup runs
+                continue   # with no past, only the Transformers chunk is timed
             tm[f"chunk128_{kind}_ctx{ctx}"] = ms(chunk_fixed(kind, ctx))
     if gd is not None:
         cache = new_cache(model)
