@@ -1,0 +1,9 @@
+workload,variant,metric,trials,median_ms,min_ms,max_ms,lowest_exact_fraction_all_variants
+burst,baseline,p95_ttft_ms,6,7933.1,7543.1,8643.6,1.0
+burst,optimized,p95_ttft_ms,6,2489.5,2330.1,3001.4,1.0
+burst,no batched decode,p95_ttft_ms,3,3794.5,3766.2,3860.0,1.0
+burst,no prefix reuse,p95_ttft_ms,3,2674.2,2673.4,3160.4,1.0
+pressure,baseline,p95_worst_gap_ms,6,389.5,339.2,433.1,1.0
+pressure,optimized,p95_worst_gap_ms,6,142.6,140.1,168.3,1.0
+pressure,no batched decode,p95_worst_gap_ms,3,161.5,161.4,164.3,1.0
+pressure,no prefix reuse,p95_worst_gap_ms,3,114.4,107.9,120.7,1.0

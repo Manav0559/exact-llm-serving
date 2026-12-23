@@ -74,8 +74,9 @@ def main() -> None:
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax.tick_params(colors=TEXT2, labelsize=8)
-    fig.suptitle("Single-mechanism ablations, Tesla T4: median, whiskers min-max over trials; every output exact",
-                 fontsize=9, color=TEXT2)
+    worst = min(min(data[w]["_exact"]) for w in METRIC)
+    fig.suptitle("Single-mechanism ablations: median, whiskers min-max over trials; %s" % (
+        "every output exact" if worst == 1.0 else "NOT all exact (lowest exact fraction %.3f)" % worst), fontsize=9, color=TEXT2)
     fig.tight_layout()
     fig.savefig(out / "ablations.png", dpi=150)
     print("wrote", out / "ablations.png", out / "ablations.csv")

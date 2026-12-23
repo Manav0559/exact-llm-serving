@@ -6,7 +6,7 @@ four public steady streams + the first two 768-token Pressure prompts). Raw: `r4
 
 | workload | variant | exact | p95 TTFT ms | p95 worst steady gap ms | makespan ms |
 |---|---|---|---|---|---|
-| burst_mini (4 requests) | baseline | 1.000 | 167.1 (p95 of 4) | - | - |
+| burst_mini (4 requests) | baseline | 1.000 | 235.4 | - | 3289.0 |
 | burst_mini | optimized | 1.000 | 87.9 | - | 1125.3 |
 | pressure_mini (6 requests) | baseline | 1.000 | 2466.7 | 231.2 | 8349.5 |
 | pressure_mini | optimized | 1.000 | 850.1 | 90.7 | 2593.9 |

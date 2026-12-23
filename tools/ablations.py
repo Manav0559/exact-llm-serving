@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", nargs="+", default=["batch", "prefix"])
+    ap.add_argument("--which", nargs="+", default=["batch", "prefix"], choices=["batch", "prefix", "executor", "scheduler"])
     ap.add_argument("--trials", type=int, default=3)
     a = ap.parse_args()
     for name in a.which:

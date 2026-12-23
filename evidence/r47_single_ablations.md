@@ -19,7 +19,8 @@ switches off only the named one. Medians of 3 trials; exact = lowest of the 3. R
 | prefix | pressure | optimized | 1.000 | 3498.6 | 100.4 | 4341.3 | 5976.5 | 48 | 4 |
 | prefix | pressure | ablation | 1.000 | 3694.1 | 94.8 | 4526.8 | 5751.3 | 51 | 0 |
 
-Judge-style scores (this run's own baseline): every optimized and ablation entry 20.0, guards pass.
+Judge-style scores (this run's own baseline, from `judge_style_*` in the raw files): batched decode off -> 19.33 Burst,
+17.23 Pressure; every other optimized and ablation entry 20.0; guards pass on all.
 Measured effects: batched decode off -> Burst p95 TTFT +67%, Pressure p95 worst gap +76%. Prefix reuse off ->
 Burst p95 TTFT +8%, Pressure p95 TTFT +6%, Pressure p95 worst gap -6% (94.8 vs 100.4 ms; prefix reuse lowers
 TTFT but the worst steady gap is slightly higher with it on this trace). Kaggle development measurement; the
