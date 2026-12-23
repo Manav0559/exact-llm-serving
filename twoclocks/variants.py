@@ -3,9 +3,14 @@
 baseline  : the published reference engine (FIFO, reference round order, Transformers forward).
 optimized : scheduler (TC_POLICY) + exact prefix reuse + fast executor (lean forward, CUDA-graph segments).
 ablation  : optimized with ONE mechanism replaced. Default (TC_ABLATE=executor): Transformers forward.
-            TC_ABLATE=prefix | executor | scheduler selects which (for extra analysis runs).
-Experiment knobs (env): TC_POLICY = round (reference round order, default) | deadline | roundplus;
-TC_GAP_MS / TC_GAP_ROUNDS (deadline), TC_EXTRA (roundplus), TC_SLICE_MS.
+            TC_ABLATE=executor | prefix | scheduler | batch selects which (for extra analysis runs).
+
+Environment switches (none is needed for normal use; the defaults are the shipped engine):
+TC_EXECUTOR: executor spec, default "fast" (flags: engine.build_executor).
+TC_BATCH: batched decode when at least this many requests are decoding (default 3, 0 = off).
+TC_SELFTEST_BUDGET_S: time budget of the warmup self-test (default SELFTEST_BUDGET_S).
+TC_POLICY = round (reference round order, default) | deadline | roundplus;
+TC_GAP_MS / TC_GAP_ROUNDS / TC_SLICE_MS (deadline), TC_EXTRA (roundplus).
 TC_FOLLOW=1: follower mode (a repeated prompt re-emits the earlier request's tokens); off by default.
 TC_FINAL_LOGITS=all|last: the oracle's prefill-logits convention (default all = default Transformers call).
 """
@@ -19,30 +24,42 @@ from .policies import DeadlinePolicy, RoundPlusPolicy
 
 
 def _is_qwen(model) -> bool:
+    """True if the model has the module layout the lean forward reads; other models (the simulator's fake
+    model) skip the self-test and calibration and run through SoloExecutor."""
     return hasattr(model, "model") and hasattr(model.model, "layers") and hasattr(model, "lm_head")
 
 
-_COSTS: dict[int, tuple[float, float]] = {}
-_SELFTEST: dict[tuple, tuple[str, str]] = {}
+# Results kept for the whole process, so only the first make_engine call pays for them.
+_COSTS: dict[int, tuple[float, float]] = {}              # calibrate(): (decode_ms, chunk_ms)
+_SELFTEST: dict[tuple, tuple[str, str]] = {}             # checked_executor(): (executor spec, result text)
 
 
-# Fallback order if the warmup self-test finds a mismatch: each tier is tried with batched decode, then
-# without it (so a batching-only failure costs only batching); tiers drop the fused kernels, the chunk
-# graph, the decode graph, cached attention + KV buffer and combinations, then the Transformers forward.
-# Scheduler and prefix reuse stay on.
+# Fallback order if the warmup self-test finds a mismatch: 32 suffixes added to the executor spec, tried in
+# this order. The rightmost loop changes fastest, so the pieces are switched off in this order:
+#   1. batched decode off (/nobatch), so a batching-only failure costs only batching;
+#   2. cached decode attention + in-place KV buffer off (/nodecattn/nokvbuf);
+#   3. chunk graphs off, then the decode graph off, then both;
+#   4. all of the above again with the fused kernels off (/nofused).
+# If every tier fails, the Transformers forward ("solo") is used. Scheduler and prefix reuse stay on.
 FALLBACK_TIERS = tuple(f + g + a + bt for f in ("", "/nofused")
                        for g in ("", "/nochunkgraph", "/nodecodegraph", "/nochunkgraph/nodecodegraph")
                        for a in ("", "/nodecattn/nokvbuf") for bt in ("", "/nobatch"))
 
 
-# Total time the warmup self-test may spend trying tiers (T4: first tier ~32 s incl. compile, later ~10 s);
-# when it is used up the Transformers path ("solo", the reference computation) is used. Start limit is 600 s.
+# Seconds the warmup self-test may spend before it stops trying tiers and uses the Transformers path ("solo",
+# the reference computation). T4 timings: first tier ~32 s including kernel compilation, later ones ~10 s
+# (evidence/r41_selftest_coverage.md). The clock starts before the first tier, but it is only read before each
+# LATER tier: the first tier always runs, and a tier that has started is never interrupted.
+# The official limits are setup 300 s, engine init 120 s and warmup 90 s. So this 240 s budget does NOT keep the
+# run inside the 90 s warmup limit: if early tiers fail, the self-test can go past it. When the first tier passes,
+# the budget is never used.
 SELFTEST_BUDGET_S = 240.0
 
 
 def _free_graphs(model) -> None:
-    """After an out-of-memory error, drop captured segment graphs (and their memory pools) so the next tier
-    starts from free memory; graphs are re-captured on demand. The lean weights view is kept."""
+    """After an out-of-memory error, drop the single-request segment graphs (graphs._CACHE) and their memory
+    pools so the next tier has more free memory; graphs are re-captured on demand. The lean weights view is
+    kept. The batched-decode graphs (batched_decode._DECODERS) are not touched here."""
     from . import graphs
     for k in [k for k in graphs._CACHE if k[0] == id(model) and k[1] != "lean"]:
         del graphs._CACHE[k]
@@ -71,9 +88,9 @@ def checked_executor(model, device, executor: str) -> tuple[str, str]:
         fails, chosen = [], "solo"
         budget = float(os.environ.get("TC_SELFTEST_BUDGET_S", SELFTEST_BUDGET_S))
         t0 = time.monotonic()
-        for tier in FALLBACK_TIERS:
+        for tier in FALLBACK_TIERS:        # "" comes first: the full fast path
             spec = executor + tier
-            if fails and time.monotonic() - t0 > budget:   # keep warmup inside the start limit: go to "solo"
+            if fails and time.monotonic() - t0 > budget:   # stop trying tiers: go to "solo"
                 fails.append(f"budget:{budget:.0f}s")
                 break
             try:
@@ -92,8 +109,9 @@ def checked_executor(model, device, executor: str) -> tuple[str, str]:
 
 def calibrate(model, device, executor: str) -> tuple[float, float]:
     """Measure (decode_ms, chunk_ms) once per process with a synchronized dummy request.
-    Runs inside the first make_engine call (the judge's warmup), outside any timed replay.
-    Holds no prompt-derived state: the dummy prompt is a constant token."""
+    Runs inside the first make_engine call (warmup), outside any timed replay. Holds no prompt-derived
+    state: the dummy prompt is a constant token. The first chunk and the first two decodes are left out of
+    the medians. Only DeadlinePolicy uses the result; otherwise it is just reported in the counters."""
     key = (id(model), executor)
     if key in _COSTS:
         return _COSTS[key]
@@ -127,6 +145,10 @@ def calibrate(model, device, executor: str) -> tuple[float, float]:
 
 
 def make_variant(context, variant: str):
+    """Build one fresh engine: choose the executor, self-test it, calibrate, choose the policy, assemble.
+
+    The self-test and calibration results are cached per process, so calls after the first only build empty
+    request state. The counters record which executor tier really runs and why."""
     model, device, max_active = context.target, context.device, int(context.max_active)
     t0 = time.perf_counter()
     clock = lambda: (time.perf_counter() - t0) * 1e3  # noqa: E731
@@ -156,9 +178,9 @@ def make_variant(context, variant: str):
         policy = RoundPlusPolicy(extra=int(os.environ.get("TC_EXTRA", 1)))
     else:
         policy = BaselinePolicy()
-    if ablate == "scheduler":
+    if ablate == "scheduler":      # swap to a different scheduler than the one `optimized` would use
         policy = BaselinePolicy() if kind != "round" else DeadlinePolicy(decode_ms=td, chunk_ms=tc)
-    follow = os.environ.get("TC_FOLLOW", "0") == "1"      # off until the organizers confirm it is allowed
+    follow = os.environ.get("TC_FOLLOW", "0") == "1"      # off by default (evidence/r23_follow.md)
     eng = Engine(model, device, max_active, policy, prefix_cache=(ablate != "prefix"), clock=clock,
                  executor=executor, follow=follow,
                  batch_threshold=batch_t if ("/batch" in executor and "nobatch" not in executor) else 0)

@@ -1,7 +1,14 @@
-"""Scheduling policies. Every action is one oracle-shaped forward (one 128-chunk or one decode for one
-request), so a policy only changes the ORDER of work, never the numerics.
+"""Alternative scheduling policies, kept for experiments. The shipped engine does not use them: `optimized` runs
+the reference round order (engine.BaselinePolicy), because each policy here improved Burst time to first token
+only by making the Pressure gaps worse, or gave no clear gain (evidence/r20_sched_sim.md).
+make_variant can select DeadlinePolicy and RoundPlusPolicy (TC_POLICY); tools/diag_traces.py runs the others.
 
-DeadlinePolicy (the optimized scheduler)
+Every action is one oracle-shaped forward (one 128-chunk or one decode for one request), so a policy only
+changes the ORDER of work, never the numerics. A policy has two methods: pick_admit(queue, eng) chooses the
+next request to admit, and run_step(eng, emit) runs the forwards of one engine step. The contract allows at
+most 8 commits per request in one step.
+
+DeadlinePolicy
   Each decoding stream r has a gap deadline  d_r = last_commit_r + G.
   Repeatedly, until the step's time slice is used:
     1. If some request is waiting for its first token, run the next prefill chunk of the oldest such
@@ -18,6 +25,9 @@ from __future__ import annotations
 
 
 class DeadlinePolicy:
+    """Prefill first, as long as every decoding stream can still meet its gap deadline (rules in the module
+    docstring). Costs are the measured decode_ms and chunk_ms; slice_ms limits one run_step."""
+
     name = "deadline"
 
     def __init__(self, gap_ms: float = 120.0, slice_ms: float = 40.0, decode_ms: float = 12.0,
@@ -30,6 +40,8 @@ class DeadlinePolicy:
         return min(queue, key=lambda r: r.seq)          # FIFO by arrival
 
     def _feasible(self, now, first_cost, decoders, G):
+        """After work of first_cost ms, can every decoder still get one decode, oldest commit first, within G
+        ms of its last commit? (EDF = earliest deadline first.)"""
         t = now + first_cost
         for r in sorted(decoders, key=lambda r: r.last_commit):
             t += self.td
@@ -118,7 +130,8 @@ class SlackMaxPolicy:
     own_round = one decode per decoding stream (+ one chunk if any prefill is pending) at calibrated
     costs, baseline_round the same at the reference path's costs. Then, like DeadlinePolicy: run the
     oldest request's next prefill chunk whenever every decoding stream can still be served before
-    last_commit + G afterwards (EDF check); G never drops below one round, so prefill always progresses; otherwise decode the stream that waited longest.
+    last_commit + G afterwards (EDF check); G never drops below one round, so prefill always progresses;
+    otherwise decode the stream that waited longest.
     Uses only observed engine state; total work is unchanged (work-conserving), so makespan is too.
     """
 

@@ -1,8 +1,13 @@
 """Inference engine: request state, admission, a pluggable scheduling policy, exact prefix reuse.
 
 Exactness rule used throughout: every forward a request sees has the same shape and inputs as in
-the judge's single-request oracle (B=1, 128-token prefill chunks aligned to position 0, then one
-token per decode), so its logits are bit-identical and the greedy tokens match.
+the single-request oracle (B=1, 128-token prefill chunks aligned to position 0, then one token per
+decode), so its logits are bit-identical and the greedy tokens match. In fp16 a different shape can
+change the order of additions, and so the rounding, and so sometimes a token. The one exception is the
+batched decode, whose kernels compute each row in the batch-1 order (twoclocks/batched_decode.py).
+
+Layers, top to bottom: Engine (queue, active set, commits) -> policy (which request runs next)
+-> executor (how one forward is computed: SoloExecutor or FastExecutor).
 """
 from __future__ import annotations
 
@@ -18,6 +23,8 @@ Emit = Callable[[str, int], None]
 
 @dataclass
 class Req:
+    """State of one request. Its life: queued -> admitted (cache and spans set) -> prefilling, one span per
+    forward -> decoding, one token per forward -> finished after exactly n_out tokens (EOS does not stop it)."""
     rid: str
     prompt: list[int]
     n_out: int
@@ -54,7 +61,12 @@ class PrefixStore:
     After a request runs prefill span [s, e), the KV of tokens [0, e) and the argmax of the logits at
     position e-1 are a pure function of prompt[:e] (spans are aligned to 0). Any later prompt whose
     span list contains [s, e) with the same prefix can start from that state, bit-identically.
-    Tensors are shared by reference: DynamicCache appends with torch.cat, never in place.
+
+    Snapshots are references, not copies. This is safe because nobody overwrites the rows they show:
+    torch.cat makes new tensors, and lean.append_kv only writes rows after the existing ones and moves to
+    a new buffer when it must grow.
+    max_tokens limits the sum of the stored prefix lengths; when it is reached, new prefixes are not
+    stored (nothing is evicted).
     """
 
     def __init__(self, max_tokens: int = 80_000):   # ~28 KB KV per token -> <= ~2.2 GB
@@ -64,6 +76,8 @@ class PrefixStore:
         self.hits_chunks = 0
 
     def put(self, prefix: list[int], cache, argmax_dev: torch.Tensor):
+        """Store the KV after `prefix`. argmax_dev is the token that follows it, or None when the chunk was
+        not final and its logits were skipped."""
         key = tuple(prefix)
         if key in self.snap or self.tokens + len(prefix) > self.max_tokens:
             return
@@ -72,7 +86,7 @@ class PrefixStore:
         self.tokens += len(prefix)
 
     def longest(self, prompt: list[int], spans: list[tuple[int, int]]):
-        """Return (span_index_reached, kv, argmax) for the longest stored span end, else None."""
+        """Return (number of spans covered, kv, argmax) for the longest stored prefix, else None."""
         for i in range(len(spans) - 1, -1, -1):
             hit = self.snap.get(tuple(prompt[:spans[i][1]]))
             if hit is not None:
@@ -83,7 +97,9 @@ class PrefixStore:
 
 
 class SoloExecutor:
-    """One request per forward, exactly the oracle's call pattern."""
+    """One request per forward through the Transformers model: exactly the oracle's call pattern. Used by the
+    baseline, by the default ablation, and as the last fallback of the self-test. `final` is ignored here:
+    the logits are always computed."""
 
     def __init__(self, model, device):
         self.model, self.device = model, device
@@ -107,9 +123,17 @@ PARTIAL_GRAPH_LENS = tuple(range(2, 64))
 
 class FastExecutor:
     """Same forwards as SoloExecutor, issued through the lean op-for-op mirror (twoclocks/lean.py).
-    On CUDA, decode steps and full 128-token prefill chunks replay CUDA-graph segments
-    (twoclocks/graphs.py); a partial last chunk runs lean eager. Bit-identity with the
-    Transformers path is checked on the T4 by probes/lean_check.py."""
+
+    On CUDA the path depends on the number of tokens in the forward:
+      1       : decode graph segments (twoclocks/graphs.py), also for a final chunk of one token
+      2-63    : a graph runner for that exact length (final chunks only)
+      64-127  : lean forward, no graphs
+      128     : full-chunk graph segments
+      B x 1   : run_batched, one decode for B requests (twoclocks/batched_decode.py)
+    Bit-identity with the Transformers path is checked by the warmup self-test and by probes/lean_check.py.
+
+    After run() / run_batched(), last_logits holds the logits just computed. For graph paths it is the
+    graph's own output buffer, so the next forward on that runner overwrites it."""
 
     def __init__(self, model, device, use_graphs: bool = True, runner_mode: str | None = None,
                  graph_decode: bool = True, graph_chunk: bool = True, dec_attn: bool | None = None,
@@ -117,7 +141,9 @@ class FastExecutor:
                  kv_buf: bool = True, batched: bool = False):
         """runner_mode: None = graph runners on CUDA, lean elsewhere; "eager" = segment runners without
         CUDA graphs (CPU tests of the runner logic). graph_decode / graph_chunk = False turn off one
-        runner (the other paths are unchanged); used by the tiered warmup self-test fallback."""
+        runner (the other paths are unchanged); used by the tiered warmup self-test fallback.
+        For dec_attn, chunk_kv and fused, None means "use the default".
+        All graphs are captured here, i.e. during warmup, never inside a timed replay."""
         from .graphs import _CACHE
         from .lean import LeanQwen2
         key = (id(model), "lean")
@@ -128,7 +154,7 @@ class FastExecutor:
         self.graph_error = None
         eager = runner_mode == "eager"
         from . import fused as fk
-        # fused elementwise ops: default fused.DEFAULT_OPS (set only after the T4 verification)
+        # fused elementwise ops: None = the default set, True = all, otherwise exactly the given names
         ops = fk.DEFAULT_OPS if fused is None else (fk.ALL_OPS if fused is True else frozenset(fused or ()))
         self.fused = frozenset(ops) if fk.available(device) else frozenset()
         self.gM = {}                 # partial final chunks: one graph runner per exact length (captured at warmup)
@@ -141,7 +167,7 @@ class FastExecutor:
                 if graph_chunk and partial_graphs:
                     self.gM = {M: get_runner(model, M, eager=eager, fused=self.fused, last_only=last)
                                for M in PARTIAL_GRAPH_LENS}
-            except Exception as ex:          # fall back to the lean eager path
+            except Exception as ex:          # fall back to the lean path; make_variant reports graph_error
                 self.graph_error = repr(ex)
                 self.g1 = self.g128 = None
                 self.gM = {}
@@ -151,7 +177,7 @@ class FastExecutor:
         # cached chunk K/V: exact on the T4 but no measurable gain (evidence/r9_chunk_kv.md) -> off by default
         self.chunk_kv = False if chunk_kv is None else chunk_kv
         self.kv_buf = kv_buf          # in-place KV append for graph runners (exact on the T4, evidence/r15_kvbuf.md)
-        self.batched = None            # exact batched decode (evidence r25-r29); off unless requested
+        self.batched = None            # exact batched decode; on only with the "/batch" flag, which make_variant adds
         if batched:
             from . import triton_gemv
             from .batched_decode import get_decoder
@@ -168,8 +194,10 @@ class FastExecutor:
 
     @torch.inference_mode()
     def run(self, req: Req, ids: list[int], final: bool = True):
-        """final=False marks a non-final prefill chunk: its logits are never used, so they are not
-        computed (returns None); the KV cache is identical either way."""
+        """One forward of `ids` for one request: updates req.cache and returns the next token as a device
+        tensor. final=False marks a non-final prefill chunk: its logits are never used, so they are not
+        computed (returns None); the KV cache is identical either way.
+        Graph results are cloned because the next replay overwrites the graph's output buffer."""
         self.forwards += 1
         self.lean.dec_attn = self.dec_attn          # runners/lean are shared per process: set per call
         self.lean.chunk_kv = self.chunk_kv
@@ -193,6 +221,7 @@ class FastExecutor:
             am = self.g1.run(ids, req.cache).clone()
             self.last_logits = self.g1.logits
             return am
+        # A runner is used only if it was captured with the current logits convention.
         last_only = final_logits_mode() == "last"
         if len(ids) == 128 and self.g128 is not None and self.g128.last_only == last_only:
             am = self.g128.run(ids, req.cache).clone()
@@ -208,10 +237,10 @@ class FastExecutor:
         self.last_logits = logits
         return torch.argmax(logits[0, -1], dim=-1)
 
-
     @torch.inference_mode()
     def run_batched(self, reqs: list, toks: list[int]) -> torch.Tensor:
-        """One exact batched decode for B requests (each row equals that request's single decode)."""
+        """One exact batched decode for B requests (each row equals that request's single decode). toks[i] is
+        the last token of reqs[i]; returns the B next tokens as a device tensor."""
         self.forwards += len(reqs)
         self.lean.dec_attn = self.dec_attn
         self.lean.fused = self.fused
@@ -222,9 +251,13 @@ class FastExecutor:
 
 
 def build_executor(model, device, spec: str):
-    """spec = "solo" | "fast" | "fast-eager", optionally followed by "/nochunkgraph", "/nodecodegraph",
-    "/nodecattn", "/nochunkkv" (one piece off; set by the tiered self-test in variants.checked_executor) or
-    "/decattn", "/chunkkv" (force a cached-attention piece on, e.g. for CPU tests)."""
+    """Build an executor from a text spec: "solo" | "fast" | "fast-eager" (graph segments run without CUDA
+    graphs), optionally followed by flags. The self-test (variants.checked_executor) falls back by adding flags.
+      off : /nochunkgraph /nodecodegraph /nopartial /nodecattn /nokvbuf /nofused /nochunkkv
+            /nobatch (wins over /batch)
+      on  : /batch (exact batched decode), /decattn and /chunkkv (force on, e.g. for CPU tests),
+            /fused (all fused kernels) or /fused=rms+act (only the named ones)
+    Unknown flags are ignored, and any other base name gives SoloExecutor."""
     base, *flags = spec.split("/")
     if base in ("fast", "fast-eager"):
         dec = False if "nodecattn" in flags else (True if "decattn" in flags else None)
@@ -245,7 +278,9 @@ def build_executor(model, device, spec: str):
 
 
 class Engine:
-    """Holds queue + active set; each step asks the policy for actions and executes them."""
+    """Holds the queue and the active set (at most max_active requests). Each step() admits requests and lets
+    the policy run forwards through prefill_chunk / decode / decode_batched. One engine serves one replay;
+    all prompt-derived state (caches, prefix store, leaders) lives in it and goes away with it."""
 
     def __init__(self, model, device, max_active: int, policy, prefix_cache: bool = False, clock=None,
                  cache_factory=None, executor: str = "solo", follow: bool = False, batch_threshold: int = 0):
@@ -268,6 +303,8 @@ class Engine:
 
     # ---------------------------------------------------------------- admission
     def _admit(self):
+        """Fill free slots from the queue. A new request takes, if possible, an earlier identical prompt as its
+        leader (follower mode), else the longest stored prefix, else an empty cache."""
         while len(self.active) < self.max_active and self.queue:
             r = self.policy.pick_admit(self.queue, self)
             self.queue.remove(r)
@@ -286,7 +323,7 @@ class Engine:
                 hit = self.store.longest(r.prompt, r.spans)
                 if hit is not None:
                     n, kv, am = hit
-                    for li, (k, v) in enumerate(kv):
+                    for li, (k, v) in enumerate(kv):   # give the stored KV to the new cache
                         r.cache.update(k, v, li)
                     if hasattr(r.cache, "n"):          # simulator cache: track length only
                         r.cache.n = r.spans[n - 1][1]
@@ -299,6 +336,7 @@ class Engine:
 
     # ---------------------------------------------------------------- actions
     def _ema(self, kind, dt):
+        """Running average of a forward's cost, for the counters and the policies that estimate costs."""
         key = "ema_" + kind
         self.counters[key] = dt if key not in self.counters else 0.8 * self.counters[key] + 0.2 * dt
 
@@ -313,10 +351,13 @@ class Engine:
         self._ema("decode_ms", self.clock() - t)
 
     def can_batch(self, n: int) -> bool:
+        """True if n decoding requests should share one batched forward. Below the threshold (3 by default)
+        single decodes are used: at B=2 the batched round was not faster (evidence/r31)."""
         return self.batch_threshold > 0 and n >= self.batch_threshold and getattr(self.exec, "batched", None) is not None
 
     def decode_batched(self, rs: list, emit: Emit):
-        """All of rs advance one token in one exact batched forward; commits in the given (admission) order."""
+        """All of rs advance one token in one exact batched forward; commits in the given (admission) order.
+        All tokens come out together at the end of the forward."""
         t = self.clock()
         am = self.exec.run_batched(rs, [r.out[-1] for r in rs])
         self.counters["forwards_decode"] += len(rs)
@@ -329,6 +370,7 @@ class Engine:
         self._ema("batched_ms", self.clock() - t)
 
     def _prefill_chunk(self, r: Req, emit: Emit):
+        """Run the next prefill span. The last span also gives the first output token, committed at once."""
         s, e = r.spans[r.next_span]
         final = r.next_span == len(r.spans) - 1
         am = self.exec.run(r, r.prompt[s:e], final=final)
@@ -352,7 +394,8 @@ class Engine:
         self.trace.append((self.clock(), "D", r.rid))
 
     def commit(self, r: Req, emit: Emit):
-        tok = int(r.pending_tok.item())    # host-ready
+        """Append the pending token to the output and send it through emit()."""
+        tok = int(r.pending_tok.item())    # waits for the GPU: the token is on the host before emit()
         r.pending_tok = None
         r.out.append(tok)
         r.last_commit = self.clock()
@@ -383,13 +426,15 @@ class Engine:
 
     # ---------------------------------------------------------------- driver entry point
     def step(self, arrivals: list[dict], emit: Emit) -> None:
+        """One engine step: queue the arrivals, admit, let the policy run forwards, drop finished requests,
+        then admit again so that a freed slot is filled in the same step."""
         self.step_commits = {}
         for a in arrivals:
             self.queue.append(Req(a["request_id"], list(a["prompt_ids"]), int(a["output_tokens"]), self.n_seen,
                                   arrived_at=self.clock()))
             self.n_seen += 1
         self._admit()
-        # full-prompt prefix hits commit their first token immediately
+        # a prompt fully covered by the prefix store already has its first token: commit it without a forward
         for r in self.active:
             if r.pending_tok is not None and not r.out:
                 self.commit(r, emit)
@@ -409,7 +454,10 @@ class Engine:
 
 class BaselinePolicy:
     """The published target-only reference: FIFO admission; each step decodes every decoding request
-    once in admission order, then runs one 128-token chunk for the oldest request still in prefill."""
+    once in admission order, then runs one 128-token chunk for the oldest request still in prefill.
+
+    `optimized` uses this order too: it was the best of the schedulers tried (evidence/r20_sched_sim.md).
+    The only difference there is that the decodes of a round may run as one batched forward."""
 
     name = "baseline"
 

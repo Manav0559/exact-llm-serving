@@ -11,6 +11,17 @@ Op-for-op mirror of modeling_qwen2.py + integrations/sdpa_attention.py for batch
   attention : decode (q=1) and first chunk -> no mask, enable_gqa=True (is_causal only when q>1);
               later chunks -> bool causal mask [1,1,q,kv], repeat_kv, is_causal=False
   MLP       : down(silu(gate(x)) * up(x)); residual adds in fp16
+
+The order of these operations and the dtype of every intermediate result are part of the exactness: a
+mathematically equal formula can round differently in fp16 / fp32.
+
+The module also holds three helpers that avoid redoing whole-cache work on every forward and give the same
+bits: append_kv, cached_decode_attention and cached_chunk_kv. They keep their buffers on the request's
+cache layer (lay._tc_kv, lay._tc_dec, lay._tc_chk), so the buffers disappear with the request.
+
+Shapes: q [1, heads, L, head_dim]; k, v [1, kv_heads, S, head_dim], where L = tokens in this forward and
+S = tokens in the cache after it. Qwen2.5-1.5B has fewer kv heads than query heads (grouped-query
+attention), so each kv head serves `groups` query heads.
 """
 from __future__ import annotations
 
@@ -21,12 +32,14 @@ import torch.nn.functional as F
 
 
 def _rotate_half(x):
+    """Split the last dim in halves (x1, x2) and return (-x2, x1), as Transformers does for RoPE."""
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2:]
     return torch.cat((-x2, x1), dim=-1)
 
 
 def _repeat_kv(h, n_rep):
+    """Repeat every kv head n_rep times in a row: [b, kvh, s, d] -> [b, kvh * n_rep, s, d]."""
     b, kvh, s, d = h.shape
     if n_rep == 1:
         return h
@@ -55,11 +68,14 @@ def cached_decode_attention(lay, q, k, v, scaling: float, groups: int, qf=None):
     inner strides (only the batch stride differs: a slice of a larger buffer). Bit-identity on the T4 is
     checked by the warmup self-test (own fallback tier) and probes/dec_attn_check.py.
 
-    lay: the request's cache layer (buffers live on it); k, v: the full cache after this step's append."""
+    lay: the request's cache layer (buffers live on it); k, v: the full cache after this step's append;
+    qf: q.float() * sf if the caller already has it, else None.
+    Buffer state lay._tc_dec = [K buffer, V buffer, rows filled], fp32, already expanded to all query heads."""
     S = k.shape[-2]
     sf = math.sqrt(scaling)
     nkv, hd = k.shape[1], k.shape[-1]
     nh = nkv * groups
+    # Usable only if it holds exactly the S-1 earlier rows and has room for one more.
     st = getattr(lay, "_tc_dec", None)
     if st is None or st[2] != S - 1 or st[0].shape[2] < S:
         cap = S + DEC_ATTN_GROW
@@ -97,7 +113,8 @@ def append_kv(lay, k_new, v_new):
 
     DynamicCache appends with torch.cat, which copies every existing row each step. Here each layer owns a
     preallocated buffer; the new rows are copied in and lay.keys / lay.values become views of the first S
-    rows. Values are pure copies, so they are bit-identical. Ownership rules keep shared prefixes safe:
+    rows. Values are pure copies, so they are bit-identical. Buffer state lay._tc_kv = [K buffer, V buffer,
+    rows filled]. Ownership rules keep shared prefixes safe:
       - the buffer is used in place only if lay.keys is still the view this function produced (same data
         pointer and length); otherwise (fresh layer, prefix-restored layer, follower detach, or a lean path
         that appended with torch.cat) a new private buffer is allocated and the current rows are copied;
@@ -129,7 +146,8 @@ def cached_chunk_kv(lay, k, v, L: int, groups: int):
     whole cache, expanded to the query heads) to SDPA. Keep those expanded copies per layer and append only
     this chunk's L rows (pure copies, so every value is identical). Returns [1, nh, S, hd] views of the
     buffers; only the head/batch strides differ from the reference's fresh tensors.
-    k, v: the full fp16 cache after this chunk's append."""
+    k, v: the full fp16 cache after this chunk's append.
+    Off by default: exact, but no measurable gain (evidence/r9_chunk_kv.md)."""
     S = k.shape[-2]
     nkv, hd = k.shape[1], k.shape[-1]
     nh = nkv * groups
@@ -157,6 +175,10 @@ def cached_chunk_kv(lay, k, v, L: int, groups: int):
 
 
 class LeanQwen2:
+    """Direct references to the model's weights plus the lean forward. It copies no weights and keeps no request
+    state, so one instance per process is shared by every engine and graph runner.
+    Only full attention is supported (no sliding-window layers)."""
+
     def __init__(self, model):
         cfg = model.config
         assert all(t == "full_attention" for t in getattr(cfg, "layer_types", ["full_attention"])), "sliding layers"
@@ -183,6 +205,8 @@ class LeanQwen2:
         self.chunk_kv = False         # cached expanded K/V for masked prefill chunks (set by FastExecutor)
         self.fused = frozenset()      # fused elementwise ops in use: subset of {rms, rope, act} (set by FastExecutor)
 
+    # _rms, _apply_rope and _act take the fused kernels (twoclocks/fused.py) or the eager ops, same bits either
+    # way. Graph runners pass their own `fused` set, because a captured graph must keep the set it was made with.
     def _rms(self, x, w, fused: frozenset | None = None):
         if "rms" in (self.fused if fused is None else fused):
             from . import fused as fk
@@ -205,6 +229,8 @@ class LeanQwen2:
         return F.silu(g) * u
 
     def _rope(self, pos):
+        """cos and sin tables for the positions `pos` [B, L]: each [B, L, head_dim], computed in fp32 and then
+        rounded to the model dtype, as Transformers does."""
         inv = self.inv_freq[None, :, None].float().expand(pos.shape[0], -1, 1).to(pos.device)
         p = pos[:, None, :].float()
         freqs = (inv.float() @ p.float()).transpose(1, 2)
@@ -226,6 +252,7 @@ class LeanQwen2:
         h = F.embedding(ids, self.embed)
         cos, sin = self._rope(pos)
         cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        # Mask [1, 1, L, S]: row i may look at every cached position up to its own.
         if L > 1 and past > 0:
             kv = past + L
             mask = (torch.arange(kv, device=dev)[None, :] <= pos[0][:, None]).view(1, 1, L, kv)

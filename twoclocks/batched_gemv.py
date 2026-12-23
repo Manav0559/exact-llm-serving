@@ -1,5 +1,11 @@
-"""Replay a known fp32 summation order for a GEMV, for many input rows at once (Stage 1 of the exact
-batched-decode study, evidence/r25_exact_batched_decode_plan.md).
+"""CPU reference for the batched GEMV kernels: replay a known fp32 summation order for many input rows at once
+(evidence/r25_exact_batched_decode_plan.md, r26, r27).
+
+GEMV = matrix-vector product, which is what a Linear layer does for one token. Floating-point addition is
+not associative: (a + b) + c and a + (b + c) can round differently. So to get the same bits as cuBLAS we must
+add the K products in the same order as cuBLAS. This module describes such an order as data and replays it.
+The engine does not use it at run time: triton_gemv.py has the fast kernels. The CPU tests check the orders built
+here against the merge lists measured on the T4 (evidence/fprev/).
 
 The order is given as a merge list over K leaves (term positions 0..K-1): merge m creates node K+m as
 (left + right) in fp32, left operand first; the last node is the dot product. The fp16 x fp16 products are
@@ -15,8 +21,10 @@ Implementations:
   replay(merges, W, X, bias, mode)     torch, all output rows x all input rows; level-parallel (every merge
                                        at the same depth is one vectorised fp32 add). Exact by construction
                                        (each add is a single rounded fp32 add, same operands, same order);
-                                       used to validate a revealed order against F.linear. Not fast: a
-                                       structured Triton kernel replaces it once the real order is known.
+                                       used to validate a measured order against F.linear. Not fast: the
+                                       engine uses the Triton kernels of triton_gemv.py.
+
+Merge-list builders for the two orders found on the T4: gemvx_merges and gemv2t_merges.
 """
 from __future__ import annotations
 
@@ -27,6 +35,7 @@ import torch
 
 
 def reference_dot(merges: list[tuple[int, int]], terms: np.ndarray) -> np.float32:
+    """Sum one row's fp32 terms in the order given by the merge list."""
     K = len(terms)
     vals = [np.float32(t) for t in terms]
     for a, b in merges:
@@ -37,7 +46,8 @@ def reference_dot(merges: list[tuple[int, int]], terms: np.ndarray) -> np.float3
 
 @lru_cache(maxsize=16)
 def _levels(merges: tuple[tuple[int, int], ...], K: int):
-    """Group merges by depth so each group only needs nodes from earlier groups."""
+    """Group merges by depth so each group only needs nodes from earlier groups. Returns, per depth, the
+    tensors (result node ids, left operand ids, right operand ids)."""
     depth = [0] * K
     groups: dict[int, list[int]] = {}
     for m, (a, b) in enumerate(merges):
@@ -191,7 +201,7 @@ def match_structure(merges: list[tuple[int, int]], K: int) -> list[dict]:
 
 
 def gemv2t_merges(K: int, lanes: int = 16, seg: int = 512) -> list[tuple[int, int]]:
-    """cuBLAS gemv2T_kernel_val order recovered on the T4 (evidence/r26_fprev_stage1.md): K split into
+    """cuBLAS gemv2T_kernel_val order recovered on the T4 (evidence r26, r27; q, o, gate and up_proj): K split into
     segments of `seg`; in segment s lane l sums s*seg + l, +lanes, ... (fresh accumulator); per lane the
     segment sums are added in order ((seg0 + seg1) + seg2 ...); then the lane sums are added sequentially."""
     assert K % seg == 0 and seg % lanes == 0
@@ -220,6 +230,7 @@ def gemv2t_merges(K: int, lanes: int = 16, seg: int = 512) -> list[tuple[int, in
 
 
 def gemvx_merges(K: int, lanes: int = 32) -> list[tuple[int, int]]:
-    """cuBLAS gemvx order recovered on the T4 for k_proj (K=1536): lane l sums l, l+lanes, ... sequentially;
-    then shuffle-down tree (lane l += lane l+16, +8, +4, +2, +1); root = lane 0."""
+    """cuBLAS gemvx order recovered on the T4: 32 lanes for k_proj, v_proj and down_proj, 8 for lm_head
+    (evidence/r27_fprev_stage2_all_shapes.md). Lane l sums l, l+lanes, ... sequentially; then shuffle-down
+    tree (lane l += lane l+lanes/2, then +lanes/4, ... +1); root = lane 0."""
     return structured_merges(K, lanes, 1, "interleave", "butterfly")

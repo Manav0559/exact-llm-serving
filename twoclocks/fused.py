@@ -1,11 +1,14 @@
 """Fused elementwise kernels (Triton) that reproduce PyTorch eager fp16 results bit for bit.
 
+"Fused" means several small GPU operations done by one kernel, which saves launches and memory passes.
+
 Each kernel recomputes, per element, exactly the operations the eager reference runs, with every
 intermediate rounded where eager rounds it (fp16 outputs of each eager op; fp32 opmath inside an op),
 and with FMA contraction disabled so that no multiply-add is fused across a rounding point.
 Accurate (not approximate) libdevice exp / IEEE division are used where eager uses expf and '/';
-rsqrt uses libdevice rsqrtf, which is what eager's ::rsqrt(float) compiles to (verified on the T4 by
-probes/fused_check.py over every positive float bit pattern before this module is trusted).
+rsqrt uses libdevice rsqrtf, which is what eager's ::rsqrt(float) compiles to. probes/fused_check.py compared
+them on the T4 over every positive float: all normal inputs match, and only subnormal inputs (below ~1.2e-38)
+differ. RMSNorm never produces those, because it adds eps = 1e-6 first (evidence/r10_r11_fused_partial.md).
 
 What stays in PyTorch: every reduction (the RMSNorm mean), because its summation order is defined by
 the eager reduce kernel.
@@ -16,8 +19,8 @@ Ops (all single-request, contiguous last dim):
   rope(x, cos, sin)    = x*cos + rotate_half(x)*sin, each product and the sum rounded to fp16
   silu_mul(g, u)       = silu(g).half() * u   (silu = g / (1 + exp(-g)) in fp32)
 
-Enabled only on CUDA with Triton available, and only after the warmup self-test passes (its own
-fallback tier, "/nofused").
+Used only on CUDA with Triton available. If the warmup self-test finds a difference, the "/nofused" fallback
+tiers go back to the eager ops.
 """
 from __future__ import annotations
 
@@ -31,10 +34,13 @@ try:
 except Exception:              # CPU-only machines: the module imports, kernels are unavailable
     HAVE_TRITON = False
 
-BLOCK = 1024
+BLOCK = 1024               # elements handled by one kernel program
 ALL_OPS = frozenset({"rms", "rope", "act"})
-DEFAULT_OPS = ALL_OPS      # verified on the T4: exact (evidence/r10_r11_fused_partial.md), +1.17 Burst / +1.52 Pressure (evidence/r14_fused_ab.md)
+# Verified on the T4: exact (evidence/r10_r11_fused_partial.md), stress score +1.17 Burst / +1.52 Pressure
+# (evidence/r14_fused_ab.md).
+DEFAULT_OPS = ALL_OPS
 
+# In every kernel: i = flat element indices of this program, m = mask that drops indices past the end.
 if HAVE_TRITON:
     @triton.jit
     def _sq_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
@@ -93,6 +99,7 @@ def available(device) -> bool:
 
 
 def _grid(n):
+    """Number of programs needed to cover n elements."""
     return ((n + BLOCK - 1) // BLOCK,)
 
 

@@ -1,14 +1,19 @@
 """Warmup self-test: the fast executor must reproduce the provided model bit for bit, or it is disabled.
 
-Runs once per process inside the first make_engine call (the judge's warmup), on fixed synthetic
-prompts (seeded token ids, never request data). Covers:
+Runs once per process inside the first make_engine call (warmup), on fixed synthetic
+prompts (seeded token ids, never request data). Tokens are compared through their logits, and the
+reference is the provided model called one request at a time, like the oracle. If any check fails, the caller
+(variants.checked_executor) tries the next fallback tier. Covers:
   - a 300-token prompt: non-final full chunks (logits skipped), then a partial final chunk;
   - a 256-token prompt: a non-final chunk, then a FULL 128-token final chunk;
   - a 145-token prompt (final chunk of 17 after past) and a 20-token prompt (first chunk of 20):
     both run the per-length partial-chunk graph runners;
+  - a 228-token prompt (final chunk of 100 after past) and a 90-token prompt (first chunk of 90): the
+    lean path without graphs;
   - a 768-token prompt with 64 decodes (the deepest context a request can reach);
   - decodes after each prompt (70 after the first: crosses the cached-attention buffer growth),
-    the final KV caches, and a cache restored from a prefix snapshot.
+    the final KV caches, and a cache restored from a prefix snapshot;
+  - with batching on: batched decodes of B = 3 to 8 requests, row by row.
 Only logits that are ever used are compared: final prefill chunks and decodes.
 """
 from __future__ import annotations
@@ -22,6 +27,8 @@ from .model import call_kwargs, chunk_spans, new_cache
 
 @torch.inference_mode()
 def _one(model, device, ex, prompt, tag, n_decode: int = 4):
+    """Prefill `prompt`, decode n_decode tokens and compare with the provided model at each step, then compare
+    the KV caches. Returns "ok" or "fail:<tag>:<where>"."""
     from .engine import Req
     ref_cache = new_cache(model)
     req = Req("selftest-" + tag, prompt, 5, 0)
@@ -64,8 +71,9 @@ def _one(model, device, ex, prompt, tag, n_decode: int = 4):
 
 @torch.inference_mode()
 def _batched_check(model, device, ex, rng) -> str:
-    """Batched decode (B = 3 and 8 for 3 steps, then B = 4..7 for one step each): every row's logits must equal the provided model's single-request decode
-    of that request, for 3 steps, on requests with different prompt lengths (different positions / caches)."""
+    """Batched decode (B = 3 and 8 for 3 steps, then B = 4..7 for one step each): every row's logits must equal
+    the provided model's single-request decode of that request. The requests have different prompt lengths, so
+    different positions and cache sizes."""
     from .engine import Req
     vocab = min(int(model.config.vocab_size), 150_000)
     lens = [5, 40, 130, 200, 257, 17, 90, 300]
@@ -111,6 +119,7 @@ def _batched_check(model, device, ex, rng) -> str:
 
 @torch.inference_mode()
 def fast_selftest(model, device, make_executor) -> str:
+    """Build the executor and run every check on it. Returns "ok" or the first failure as text."""
     rng = random.Random(1234)
     vocab = min(int(model.config.vocab_size), 150_000)
     ex = make_executor()
