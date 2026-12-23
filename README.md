@@ -4,11 +4,12 @@ An inference engine for Qwen2.5-1.5B (FP16) that serves requests arriving over t
 - It cuts time to first token and the pauses between streamed tokens.
 - It keeps every output token identical to a single-request greedy reference.
 
-Status (2 Dec): final engine = scheduler/prefix design frozen on 30 Nov + exact forward-path speed-ups
-added and verified on 1-2 Dec (cached decode attention, fused elementwise kernels, per-length graphs for
-short final chunks, in-place KV append). Bit-identical output on every public request and on 40+
-generated traces spanning the official input bounds. Development measurements were taken on Kaggle T4s
-(`evidence/`, development only); official practice numbers come from a Colab T4 run of the command below.
+Status (ship tag `final-7dec-a`): scheduler/prefix design frozen on 30 Nov; exact forward-path speed-ups added
+and verified on 1-3 Dec (cached decode attention, fused elementwise kernels, per-length graphs for short final
+chunks, in-place KV append, exact batched decode); warmup self-test with fallback tiers and a time budget (6-7 Dec).
+Bit-identical output on every public request and on 50+ generated traces spanning the official input bounds.
+Development measurements were taken on Kaggle and Colab T4s (`evidence/`, development only); official practice
+numbers come from a Colab T4 run of the command below.
 
 ## Layout
 
@@ -19,10 +20,16 @@ generated traces spanning the official input bounds. Development measurements we
 | `twoclocks/policies.py` | Alternative schedulers evaluated (deadline-feasible, round-plus); `optimized` keeps the reference round order, which scored best on stress traces |
 | `twoclocks/lean.py` | Lean forward: same tensor ops as Transformers, bit-identical, less Python overhead |
 | `twoclocks/graphs.py` | Decode with CUDA-graph segments; attention stays eager |
-| `twoclocks/fused.py` | Triton kernels reproducing eager fp16 elementwise results (off by default) |
+| `twoclocks/fused.py` | Triton kernels reproducing eager fp16 elementwise results (RMSNorm, RoPE, SiLU-mul) |
+| `twoclocks/batched_decode.py`, `twoclocks/batched_gemv.py`, `twoclocks/triton_gemv.py` | Exact batched decode: Triton GEMVs that replay the batch-1 cuBLAS reduction order, graph-captured per batch size |
+| `twoclocks/variants.py` | Builds `optimized` / `ablation`; environment switches (table below) |
+| `twoclocks/selftest.py` | Warmup self-test against the batch-1 oracle, fallback tiers, time budget |
+| `twoclocks/model.py` | Reference forwards (default Transformers call, one request per forward) shared by the oracle, engines and probes |
 | `twoclocks/driver.py` | Practice replay driver + metrics |
 | `twoclocks/sim.py`, `tools/sim_policies.py` | Virtual-time simulator for scheduling policies |
 | `tools/practice.py` | Runs baseline / optimized / ablation and writes `results/practice.json` |
+| `tools/ablations.py` | Supplementary single-mechanism ablations (`TC_ABLATE=batch`, `prefix`) under `results/abl_*/` |
+| `tools/live_check.py` | Fresh run of a mini-trace with oracle check and per-request timestamps |
 | `probes/` | GPU checks: bit-identity and timings |
 | `tests/` | CPU tests on a tiny random model |
 
@@ -41,7 +48,7 @@ python kit/benchmark/setup_t4.py && python tools/practice.py
 Other tools:
 
 ```bash
-python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 15 tests
+python tests/test_engine.py                               # CPU tests (tiny random Qwen2), 23 tests
 python tools/stress.py --traces 10 --seed 1               # T4: generated traces at the official bounds
 python probes/lean_check.py                               # T4: bit-identity of the fast path vs Transformers
 python probes/overlap_check.py                            # T4: decode || chunk on two streams (exactness, timing)
