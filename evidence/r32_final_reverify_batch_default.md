@@ -37,7 +37,7 @@ rows' cache appends (pure copies, exact), fewer per-row launches.
 | makespan Burst (ms) | ~12,000 | ~3,700-3,900 | ~11,800 | |
 
 Every replay exact_fraction 1.0. (Before batching, practice was ~1.9-2.1x Burst / ~1.8-2.4x Pressure.)
-The official results/practice.json still comes from the user's own Colab run of OFFICIAL_RUN.ipynb.
+The official results/practice.json comes from the 18 December Colab run of OFFICIAL_RUN.ipynb.
 
 ## Stress seeds 12 and 13 (10 traces each, defaults): 20/20 exact, every guard passes
 
