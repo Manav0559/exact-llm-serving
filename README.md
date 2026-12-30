@@ -21,6 +21,8 @@ faster exact forwards (batched decode included). Runs that switch off only batch
 During development the engine was exact on 200 random traces at the official input bounds (stress seeds 2-21; seeds
 12-21 with batched decode on, the earlier ones before it was added). `evidence/INDEX.md` lists every development measurement and the script that made it.
 
+The code was written with AI assistance. Details are in `report.pdf`, section 5.
+
 ## Layout
 
 | Path | What |

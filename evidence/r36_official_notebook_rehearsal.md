@@ -1,8 +1,8 @@
 # r36: rehearsal of 06_colab/OFFICIAL_RUN.ipynb end to end on a fresh Colab T4 (4 Dec)
 
-What was run: the official notebook file itself (sha1 8dd3afdd...), uploaded into a fresh Colab runtime in the
-user's current Google account, Runtime -> Run all. The only change: the last cell (`files.download` of
-results.zip) was replaced by a listing of results/ so nothing was downloaded to the user's machine. The Drive copy
+What was run: the official notebook file itself (sha1 8dd3afdd...), uploaded into a fresh Colab runtime in
+Manav's Google account, Runtime -> Run all. The only change: the last cell (`files.download` of
+results.zip) was replaced by a listing of results/ so nothing was downloaded to Manav's machine. The Drive copy
 is named `REHEARSAL_not_official_4dec.ipynb`.
 
 Checks:
@@ -22,4 +22,4 @@ Every replay exact (exact_fraction 1.0), both guards pass. Pressure optimized tr
 104.2 ms; p95 TTFT 3650 / 3719 / 3639 ms (baseline ~12.06 s).
 
 Conclusion: the official notebook works unattended on a fresh runtime and produces full marks on the practice
-workloads. The user's own run (with the download cell) produces the official results/.
+workloads. The 18 December run (with the download cell) produced the official results/.

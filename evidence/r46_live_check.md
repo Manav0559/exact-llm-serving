@@ -12,5 +12,5 @@ four public steady streams + the first two 768-token Pressure prompts). Raw: `r4
 | pressure_mini | optimized | 1.000 | 850.1 | 90.7 | 2593.9 |
 
 Optimized counters: executor fast/batch, self-test ok, final logits all; Burst mini reused 1 prefix chunk
-(full prompt hit 1). Tool output ends with "ALL OPTIMIZED OUTPUTS EXACT". Colab notebook for the user's own
+(full prompt hit 1). Tool output ends with "ALL OPTIMIZED OUTPUTS EXACT". Colab notebook for Manav's own
 rehearsal: 06_colab/LIVE_CHECK_REHEARSAL.ipynb (outside the repo).
