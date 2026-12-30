@@ -25,7 +25,7 @@ forwards), r25 to r32 (batched decode), r47 (what each mechanism contributes).
 | [r39_batch_edges_colab](r39_batch_edges_colab.md) | Six edge cases for batched decode (decoder count flips, 8 at maximum context, shared prefixes, buffer growth, follower mode, last-row logits) | all exact, 0 guard failures | exact on the newest path's edges |
 | [r40_replay_leak_seed17](r40_replay_leak_seed17.md) | 30 replays in one process, a fresh engine each | 30/30 exact, 0 engines alive, tensor and CUDA memory growth 0 | no state survives a replay |
 | [r41_selftest_coverage](r41_selftest_coverage.md) | Warmup self-test extended to B = 4..7 and a 768-token prompt + 64 decodes | ok on the T4 (32 s, outside the timed replay) | adopted, `final-3dec-c` |
-| [r44_selftest_budget](r44_selftest_budget.md) | Self-test time budget (240 s, then the Transformers path) and graph cleanup after out-of-memory, with injected failures | normal path unchanged; both failure paths exact | adopted, `final-7dec-a` |
+| [r44_selftest_budget](r44_selftest_budget.md) | Self-test time budget (240 s, 50 s since 30 Dec, then the Transformers path) and graph cleanup after out-of-memory, with injected failures | normal path unchanged; both failure paths exact | adopted, `final-7dec-a` |
 
 ### Stress seeds
 
