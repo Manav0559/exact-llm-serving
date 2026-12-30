@@ -114,7 +114,7 @@ identical prefix computations. The order of work is the reference round order, w
 **Warmup self-test** (`selftest.py`): compares the fast path with the provided model bit for bit on seven synthetic
 prompts (full, partial and first chunks, graph and lean paths, the longest prompt with 64 decodes, a restored
 prefix) and on batched rounds of 3 to 8 requests. On a mismatch the engine tries the tiers in
-`variants.FALLBACK_TIERS`, each with and without batched decode, and in the end the Transformers forward. After 240 s
+`variants.FALLBACK_TIERS`, each with and without batched decode, and in the end the Transformers forward. After 50 s
 it goes straight to the Transformers forward. The counters `executor` and `fast_selftest` show the tier in use.
 
 **State across replays**: every `make_engine` call starts with an empty queue, KV caches and prefix store. The
@@ -135,7 +135,7 @@ regenerate `results/` from that commit.
 | `TC_FOLLOW` | `0` | `1` = a request whose prompt equals an earlier one in the same replay re-emits that request's tokens, then continues from its KV cache |
 | `TC_POLICY` | `round` | Scheduler for experiments: `round`, `deadline`, `roundplus` |
 | `TC_EXECUTOR` | `fast` | Executor with optional flags for experiments: `/nofused`, `/fused=rms+act`, `/nodecattn`, `/nokvbuf`, `/nopartial`, `/nochunkgraph`, `/nodecodegraph`, `/chunkkv` |
-| `TC_SELFTEST_BUDGET_S` | `240` | Time the self-test may spend on fallback tiers |
+| `TC_SELFTEST_BUDGET_S` | `50` | Time the self-test may spend on fallback tiers |
 
 ## Evaluated and not adopted
 
@@ -146,6 +146,5 @@ regenerate `results/` from that commit.
 - Decode and prefill chunk on two CUDA streams: exact, but only 3-5 ms saved per round
   (`evidence/r5_overlap_and_logits.md`).
 - Cached expanded K/V for prefill chunks: exact, no measurable gain (`evidence/r9_chunk_kv.md`).
-- Launching the next forward before reading the token: the GPU is idle only 0.7% of a replay (`evidence/r21_idle.md`).
 - Batched decode with stock cuBLAS, and speculative verification: a multi-row cuBLAS forward changes fp16 rounding, so
   it can flip a token.

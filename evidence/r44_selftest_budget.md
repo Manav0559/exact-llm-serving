@@ -20,3 +20,7 @@ CPU: full tests/test_engine.py passes, with two new tests (budget -> solo; OOM -
 
 No timed cost (warmup is outside the replay), passing path unchanged, failure paths exact. Verdict: adopt.
 Tag final-7dec-a.
+
+Later change (30 Dec): the default budget is 50 s instead of 240 s, because the official warmup limit is 90 s. Only the
+constant changed, and it is read only after a tier has failed, so a passing warmup is the same. Checked with the CPU
+tests; not run again on a T4.
