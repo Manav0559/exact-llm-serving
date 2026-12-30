@@ -6,8 +6,8 @@ One row per note: what was tested, the key number, the decision. The official re
 Reading order for the main ideas: r5 (why shapes matter), r7 (where the time goes), r8 and r10 (faster identical
 forwards), r25 to r32 (batched decode), r47 (what each mechanism contributes).
 
-- Machines: r5-r6 Colab, r7-r24 Kaggle, r26-r37 and r39-r45 Colab, r38 and r46-r48 Kaggle. All Tesla T4 with torch
-  2.12.0+cu126 and transformers 5.15.1. `r20_sched_sim`, `r29_sim_batched_decode` and `r25` are CPU-only studies.
+- Machines: r5-r6 Colab, r7-r24 Kaggle, r26-r37, r39-r45 and r49 Colab, r38, r46-r48 and r51 Kaggle. All Tesla T4 with torch
+  2.12.0+cu126 and transformers 5.15.1. `r20_sched_sim`, `r29_sim_batched_decode`, `r25` and `r50` are CPU-only studies.
 - Ship tags, oldest first: `final-2dec`, `final-2dec-b`, `final-3dec`, `final-3dec-b`, `final-3dec-c`, `final-7dec-a`.
 - Sources named in the notes but not in this repository: `runs/` (raw logs of single runs; the first four Colab runs
   are cited below as colab-r1 to colab-r4), `PROCESS_LOG`, `06_colab/` (notebooks), and `tools/fuzz_cpu.py` (on branch
@@ -26,6 +26,7 @@ forwards), r25 to r32 (batched decode), r47 (what each mechanism contributes).
 | [r40_replay_leak_seed17](r40_replay_leak_seed17.md) | 30 replays in one process, a fresh engine each | 30/30 exact, 0 engines alive, tensor and CUDA memory growth 0 | no state survives a replay |
 | [r41_selftest_coverage](r41_selftest_coverage.md) | Warmup self-test extended to B = 4..7 and a 768-token prompt + 64 decodes | ok on the T4 (32 s, outside the timed replay) | adopted, `final-3dec-c` |
 | [r44_selftest_budget](r44_selftest_budget.md) | Self-test time budget (240 s, 50 s since 30 Dec, then the Transformers path) and graph cleanup after out-of-memory, with injected failures | normal path unchanged; both failure paths exact | adopted, `final-7dec-a` |
+| [r51_official_canary](r51_official_canary.md) (data: `r51_official_canary/`) | The organisers' four reference tokens, one request and 8 copies | all versions match | no change |
 
 ### Stress seeds
 
@@ -82,6 +83,7 @@ the guards. Seeds 2-11 ran without batched decode, 12-21 with it (seeds 2 and 3 
 | [r5_overlap_and_logits](r5_overlap_and_logits.md) | Decode and prefill chunk on two CUDA streams | exact, only 3-5 ms saved per round |
 | [r9_chunk_kv](r9_chunk_kv.md) | Cached expanded K/V for prefill chunks | exact, no gain (171.4 -> 171.0 ms) |
 | [r20_sched_sim](r20_sched_sim.md) | Deadline, RoundSlack and Incumbent schedulers | each trades Pressure for Burst; the reference round order is best on both machine models |
+| [r50_weighted_goal](r50_weighted_goal.md) | Orders for the goal 0.25 x first-token time + 0.75 x longest pause | shipped order within 4% of the best relative to the baseline, but not best in milliseconds on Pressure |
 | [r21_idle](r21_idle.md) | Launch the next forward before reading the token | GPU idle is only 0.7% |
 | [r33_batched_append_decision](r33_batched_append_decision.md), data in [r33_batched_append_t4](r33_batched_append_t4.md) | Cache appends inside the graphs (branch `batched-append`) | exact, B = 8 round 81 -> 52 ms, ratios up on 17 of 19 batching traces, but at most 0.06 points on the judge-machine models |
 | [r34_batch_stage1_exact](r34_batch_stage1_exact.md) | The same plus fp32 staging (branch `batch-stage1`) | exact, B = 8 3.04x; parked for the same reason |
@@ -103,6 +105,7 @@ Ready but off by default: `TC_FINAL_LOGITS=last` ([r20_logits](r20_logits.md)) a
 | [r36](r36_official_notebook_rehearsal.md), [r37](r37_official_notebook_rehearsal_b.md), [r42](r42_official_notebook_rehearsal_c.md), [r45](r45_official_notebook_rehearsal_7dec.md) | Rehearsals of the official notebook for four ship tags | Burst 3.16x, 3.67x, 3.12x, 3.43x; Pressure 3.80x, 3.50x, 3.38x, 3.00x; all exact | superseded by `../results/` |
 | [r46_live_check](r46_live_check.md) (data: `r46_live_check/`) | Live-check rehearsal | burst_mini p95 TTFT 235.4 -> 87.9 ms, pressure_mini worst gap 231.2 -> 90.7 ms, all exact | superseded by `../results/live/` |
 | [r48_request_count](r48_request_count.md) (data: `r48_request_count/`) | 4, 6, 8, 10 and 12 requests, alone or joining four running replies (Kaggle) | 480/480 requests exact; first token 1.64x faster with 4 requests at once, 3.10x with 12 | documents the weak case, no change |
+| [r49_repeat_29dec](r49_repeat_29dec.md) (data: `r49_repeat_29dec/`) | The official test repeated on another Colab T4 | Burst 3.31x, Pressure 3.36x, all exact | agrees with `../results/` |
 
 ## Which script made which note
 
@@ -134,9 +137,11 @@ Ready but off by default: `TC_FINAL_LOGITS=last` ([r20_logits](r20_logits.md)) a
 | `tools/figures.py` | r16 (`kaggle_practice_r16/figures/`) |
 | `tools/host_gaps.py` | r8_ab_end_to_end |
 | `tools/live_check.py` | r8_dec_attn, r16, r17, r46, `../results/live/` |
-| `tools/practice.py` | r6, r8_ab_end_to_end, r16, r19, r32, r36, r37, r42, r45, `../results/` |
+| `tools/practice.py` | r6, r8_ab_end_to_end, r16, r19, r32, r36, r37, r42, r45, r49, `../results/` |
 | `tools/replay_leak.py` | r40 |
 | `tools/stress.py` | see "Stress seeds"; `--gaps` in r35, follower mode in r23 |
 | `tools/kaggle_job.py`, `tools/make_colab.py`, `tools/run_many.py` | start the Kaggle and Colab runs |
 | `tools/sim_policies.py` | early policy comparison, no note |
-| `tools/check_results.py` | checks `../results/` |
+| `tools/check_results.py` | checks `../results/`, r49 |
+| `tools/canary.py` | r51 |
+| `tools/weighted_goal.py` | r50 |
