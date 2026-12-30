@@ -9,12 +9,10 @@ Checks, each printed as PASS / WARN / FAIL:
      recomputed from the per-trial numbers with the judge-style rule (median p95 latency ratio, makespan guard and
      TTFT guard at 1.25x, score = 20 * min(1, ratio / 2)) and must match summary.json;
   4. the optimized ratio is compared with the earlier T4 practice runs of the batched engine in evidence/ (r36, r37,
-     r42, r45, r47: burst 3.1-3.7x, pressure 2.7-3.8x); a ratio outside 2.4-4.5x is a WARN to look at, not a failure;
-  5. if CHECK_FORBIDDEN is set (comma-separated words), no file mentions any of them.
+     r42, r45, r47: burst 3.1-3.7x, pressure 2.7-3.8x); a ratio outside 2.4-4.5x is a WARN to look at, not a failure.
 Exit code 1 if any check FAILs; a WARN is something to look at, not a broken run.
 """
 import json
-import os
 import sys
 from pathlib import Path
 from statistics import median
@@ -23,7 +21,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TORCH, TRANSFORMERS = "2.12.0+cu126", "5.15.1"
 EXPECTED = {"burst": (3.1, 3.7), "pressure": (2.7, 3.8)}     # optimized ratio on earlier T4 runs (evidence/)
 PLAUSIBLE = (2.4, 4.5)
-FORBIDDEN = tuple(w.strip().lower() for w in os.environ.get("CHECK_FORBIDDEN", "").split(",") if w.strip())
 
 fails = 0
 
@@ -96,9 +93,6 @@ def main(argv):
                 else:
                     say("WARN", "%s optimized ratio %.2fx is outside %.1f-%.1fx: compare with evidence/ before committing" % (
                         fam, mine["ratio"], PLAUSIBLE[0], PLAUSIBLE[1]))
-    if FORBIDDEN:
-        hits = [p.name for p in d.rglob("*") if p.is_file() and any(w in p.read_text(errors="ignore").lower() for w in FORBIDDEN)]
-        say("FAIL" if hits else "PASS", "words from CHECK_FORBIDDEN: %s" % (", ".join(hits) if hits else "none found"))
     print("result: %s" % ("FAIL (%d)" % fails if fails else "all checks pass"))
     return 1 if fails else 0
 

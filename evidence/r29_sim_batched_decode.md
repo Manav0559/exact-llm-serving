@@ -17,7 +17,7 @@ run as one batched forward when at least T requests are decoding, commits in adm
 | batched:3, kernel 0.6x time (after tuning) | 19.67 | 20.00 | 19.31 | 20.00 |
 
 Expected gain at T=3: ~+1 latency point (Colab-like CPU) to ~+4.7 (fast CPU), out of 40. Neither family loses on
-either machine -> passes the advisor's build rule (>= +1 on a fast-CPU machine, no family loss).
+either machine -> passes the AI advisor's build rule (>= +1 on a fast-CPU machine, no family loss).
 
 Why a high threshold hurts Pressure: in a batched round all tokens are emitted at the end of the forward; in a
 sequential round the first stream commits near the start. Switching between the two modes moves a steady

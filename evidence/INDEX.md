@@ -6,7 +6,7 @@ One row per note: what was tested, the key number, the decision. The official re
 Reading order for the main ideas: r5 (why shapes matter), r7 (where the time goes), r8 and r10 (faster identical
 forwards), r25 to r32 (batched decode), r47 (what each mechanism contributes).
 
-- Machines: r5-r6 Colab, r7-r24 Kaggle, r26-r37 and r39-r45 Colab, r38, r46 and r47 Kaggle. All Tesla T4 with torch
+- Machines: r5-r6 Colab, r7-r24 Kaggle, r26-r37 and r39-r45 Colab, r38 and r46-r48 Kaggle. All Tesla T4 with torch
   2.12.0+cu126 and transformers 5.15.1. `r20_sched_sim`, `r29_sim_batched_decode` and `r25` are CPU-only studies.
 - Ship tags, oldest first: `final-2dec`, `final-2dec-b`, `final-3dec`, `final-3dec-b`, `final-3dec-c`, `final-7dec-a`.
 - Sources named in the notes but not in this repository: `runs/` (raw logs of single runs; the first four Colab runs
@@ -102,6 +102,7 @@ Ready but off by default: `TC_FINAL_LOGITS=last` ([r20_logits](r20_logits.md)) a
 | [r35_pressure_gap_diagnosis](r35_pressure_gap_diagnosis.md) | Why two Pressure traces scored below the 2x cap in r32 | run-to-run variance: 1.48x and 1.73x became 3.1x and 4.0x on a repeat | no change |
 | [r36](r36_official_notebook_rehearsal.md), [r37](r37_official_notebook_rehearsal_b.md), [r42](r42_official_notebook_rehearsal_c.md), [r45](r45_official_notebook_rehearsal_7dec.md) | Rehearsals of the official notebook for four ship tags | Burst 3.16x, 3.67x, 3.12x, 3.43x; Pressure 3.80x, 3.50x, 3.38x, 3.00x; all exact | superseded by `../results/` |
 | [r46_live_check](r46_live_check.md) (data: `r46_live_check/`) | Live-check rehearsal | burst_mini p95 TTFT 235.4 -> 87.9 ms, pressure_mini worst gap 231.2 -> 90.7 ms, all exact | superseded by `../results/live/` |
+| [r48_request_count](r48_request_count.md) (data: `r48_request_count/`) | 4, 6, 8, 10 and 12 requests, alone or joining four running replies (Kaggle) | 480/480 requests exact; first token 1.64x faster with 4 requests at once, 3.10x with 12 | documents the weak case, no change |
 
 ## Which script made which note
 
@@ -128,6 +129,7 @@ Ready but off by default: `TC_FINAL_LOGITS=last` ([r20_logits](r20_logits.md)) a
 | `probes/selftest_budget.py` | r44 |
 | `probes/selftest_time.py` | r41 |
 | `tools/ablations.py`, `tools/ablation_figure.py` | r47, `../results/abl_*/`, `../results/figures/` |
+| `tools/concurrency.py` | r48 |
 | `tools/diag_traces.py` | r20_sched_sim, r29_sim_batched_decode, r33 |
 | `tools/figures.py` | r16 (`kaggle_practice_r16/figures/`) |
 | `tools/host_gaps.py` | r8_ab_end_to_end |
