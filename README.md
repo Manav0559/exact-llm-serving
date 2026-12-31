@@ -72,7 +72,7 @@ On a CPU (needs torch and transformers; figures need matplotlib):
 
 ```bash
 python tests/test_engine.py                   # 23 tests
-python tools/check_results.py                 # recompute the scores in results/ from the raw trials
+python tools/check_results.py                 # recompute the scores from the per-trial metrics in results/summary.json
 python tools/stress.py --cpu-tiny --traces 4  # stress logic on a tiny model
 python tools/live_check.py --tiny --out /tmp/live.json    # live check on a tiny model
 python probes/fprev_gemv.py --selftest        # summation-order recovery on known trees
@@ -91,7 +91,8 @@ forward computes exactly what the reference computes for that request:
   equals its own one-request forward bit for bit.
 
 Speed comes from making these forwards cheaper, reading the weights once for several decodes, and reusing
-identical prefix computations. The order of work is the reference round order, which scored best overall.
+identical prefix computations. The order of work is the reference round order: in the simulations no other scheduler
+scored higher on both Burst and Pressure (`evidence/r20_sched_sim.md`).
 
 **Variant `optimized`**
 - *Lean forward and CUDA graphs* (`lean.py`, `graphs.py`): graphs for decode, full 128-token chunks and final chunks
@@ -141,10 +142,11 @@ regenerate `results/` from that commit.
 
 ## Evaluated and not adopted
 
-- Schedulers that favour prefill (deadline, round-plus, SlackMax, RoundSlack, Incumbent): each trades Pressure gaps for
-  Burst TTFT. Finishing prefill sooner puts more streams into decode at once, so every steady stream's round gets
-  longer. `evidence/r20_sched_sim.md` has the final comparison of deadline, RoundSlack and Incumbent; round-plus and
-  SlackMax have no note, but `tools/sim_policies.py` and `tools/diag_traces.py` can run them.
+- Schedulers that favour prefill (deadline, round-plus, SlackMax, RoundSlack, Incumbent). In `evidence/r20_sched_sim.md`,
+  deadline and Incumbent gain on Burst but lose on Pressure: finishing prefill sooner puts more streams into decode at
+  once, so every steady stream's round gets longer. RoundSlack gains at most 0.06 points on Burst and nothing on
+  Pressure. The rule was to adopt a scheduler only if it was better on both, and none was. Round-plus and SlackMax
+  have no note, but `tools/sim_policies.py` and `tools/diag_traces.py` can run them.
 - Decode and prefill chunk on two CUDA streams: exact, but only 3-5 ms saved per round
   (`evidence/r5_overlap_and_logits.md`).
 - Cached expanded K/V for prefill chunks: exact, no measurable gain (`evidence/r9_chunk_kv.md`).
