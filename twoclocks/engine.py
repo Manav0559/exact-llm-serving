@@ -456,7 +456,8 @@ class BaselinePolicy:
     """The published target-only reference: FIFO admission; each step decodes every decoding request
     once in admission order, then runs one 128-token chunk for the oldest request still in prefill.
 
-    `optimized` uses this order too: it was the best of the schedulers tried (evidence/r20_sched_sim.md).
+    `optimized` uses this order too: no other scheduler tried was better on both tests
+    (evidence/r20_sched_sim.md).
     The only difference there is that the decodes of a round may run as one batched forward."""
 
     name = "baseline"

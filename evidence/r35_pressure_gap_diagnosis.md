@@ -49,7 +49,7 @@ no sub-cap trace in either build.
   81 -> 47 ms) suggests, because the worst round usually has fewer than 8 decoders and always includes a chunk.
 - A trace falls below the cap only when the baseline's worst gap < 2x ours: < ~226 ms for final-3dec, < ~198 ms for
   batch-stage1. The baseline never went below 260 ms in 28 replays here, so both builds keep the cap on these traces.
-- The r32 sub-cap results (1.48x, 1.73x) did not reproduce in 4 more replays of those traces. Most likely a one-off
-  stall on the shared Colab VM; neither build would prevent that.
+- The r32 sub-cap results (1.48x, 1.73x) did not reproduce when each of the two traces was run once more
+  (3.1x, 4.0x). Most likely a one-off stall on the shared Colab VM; neither build would prevent that.
 - Decision unchanged: final-3dec stays shipped (r33 gate 4). The ~12% headroom is real but does not move points on a
   Colab-like judge.

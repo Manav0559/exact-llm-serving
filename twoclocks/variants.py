@@ -50,8 +50,8 @@ FALLBACK_TIERS = tuple(f + g + a + bt for f in ("", "/nofused")
 # the reference computation). T4 timings: first tier ~32 s including kernel compilation, later ones ~10 s
 # (evidence/r41_selftest_coverage.md). The clock starts before the first tier, but it is only read before each
 # LATER tier: the first tier always runs, and a tier that has started is never interrupted.
-# The official warmup limit is 90 s. At these timings, 50 s leaves room for the first tier and two later ones
-# (about 32 + 10 + 10 s) and then stops. When the first tier passes, the budget is never used.
+# The aim is a warmup under 90 s (the kit sets no warmup limit). At these timings, 50 s leaves room for the first
+# tier and two later ones (about 32 + 10 + 10 s) and then stops. When the first tier passes, the budget is never used.
 SELFTEST_BUDGET_S = 50.0
 
 

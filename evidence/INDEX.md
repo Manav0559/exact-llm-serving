@@ -82,9 +82,9 @@ the guards. Seeds 2-11 ran without batched decode, 12-21 with it (seeds 2 and 3 
 |---|---|---|
 | [r5_overlap_and_logits](r5_overlap_and_logits.md) | Decode and prefill chunk on two CUDA streams | exact, only 3-5 ms saved per round |
 | [r9_chunk_kv](r9_chunk_kv.md) | Cached expanded K/V for prefill chunks | exact, no gain (171.4 -> 171.0 ms) |
-| [r20_sched_sim](r20_sched_sim.md) | Deadline, RoundSlack and Incumbent schedulers | each trades Pressure for Burst; the reference round order is best on both machine models |
+| [r20_sched_sim](r20_sched_sim.md) | Deadline, RoundSlack and Incumbent schedulers | none is better on both tests, which was the rule for adopting one. RoundSlack (both machine models) and deadline:150 (fast CPU) have a slightly higher average, by about 0.1 points or less |
 | [r50_weighted_goal](r50_weighted_goal.md) | Orders for the goal 0.25 x first-token time + 0.75 x longest pause | shipped order within 4% of the best relative to the baseline, but not best in milliseconds on Pressure |
-| [r21_idle](r21_idle.md) | Launch the next forward before reading the token | GPU idle is only 0.7% |
+| [r21_idle](r21_idle.md) | Launch the next forward before reading the token | GPU idle was only 0.7% (2 Dec, before batched decode; batched rounds leave more idle time, see r32) |
 | [r33_batched_append_decision](r33_batched_append_decision.md), data in [r33_batched_append_t4](r33_batched_append_t4.md) | Cache appends inside the graphs (branch `batched-append`) | exact, B = 8 round 81 -> 52 ms, ratios up on 17 of 19 batching traces, but at most 0.06 points on the judge-machine models |
 | [r34_batch_stage1_exact](r34_batch_stage1_exact.md) | The same plus fp32 staging (branch `batch-stage1`) | exact, B = 8 3.04x; parked for the same reason |
 | literature study (not in this repository) | Speculative decoding, batch-invariant kernels, megakernels, static padded KV, torch.compile, L2 persistence, MPS | not bit-identical to the oracle, or not available on the T4 (sm_75) |
@@ -97,7 +97,7 @@ Ready but off by default: `TC_FINAL_LOGITS=last` ([r20_logits](r20_logits.md)) a
 | Note | Run | Result | Status |
 |---|---|---|---|
 | [r6_practice_and_ab](r6_practice_and_ab.md) | Practice on 1 Dec, and an A/B against the frozen commit | Burst 1.97x, Pressure 2.36x; the T4 slows ~5% under sustained load | superseded |
-| [r8_ab_end_to_end](r8_ab_end_to_end.md) | Practice on a faster-CPU Kaggle VM | Burst 1.69x, Pressure 1.53x: the reference engine is CPU-bound, ours GPU-bound, so ratios depend on the machine | machine note still valid |
+| [r8_ab_end_to_end](r8_ab_end_to_end.md) | Practice on a faster-CPU Kaggle VM | Burst 1.69x, Pressure 1.53x: the reference engine is CPU-bound and ours was GPU-bound, so ratios depend on the machine | before batched decode; large batched rounds are limited by the CPU too (r32) |
 | [r16_final_confirmation](r16_final_confirmation.md) (data: `kaggle_practice_r16/`) | Practice, live check, stress before/after the 2 Dec speed-ups | Burst 2.09x, Pressure 1.90x | superseded by batched decode |
 | [r17_final_check](r17_final_check.md) | First-time costs inside a replay, live check | worst 7.8 ms, then 5.6 ms | first-time check repeated in r32, r38 |
 | [r19_ship](r19_ship.md) | Partial graphs (124 cases), practice | all exact; Burst 1.91x, Pressure 1.81x | superseded by r32 |
